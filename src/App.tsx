@@ -47,7 +47,7 @@ import {SearchPageView} from './components/SearchPageView';
 import {SettingsView} from './components/SettingsView';
 import {StoriesBar} from './components/StoriesSection';
 import {saveAccountToVault} from './lib/accountVault';
-import {subscribeIncomingCalls} from './lib/callService';
+import {requestCallNotificationPermission, subscribeIncomingCalls} from './lib/callService';
 import {
   auth,
   authPersistenceReady,
@@ -55,6 +55,7 @@ import {
   isFirebaseUserVerified,
   signOutFirebase,
 } from './lib/firebase';
+import {isAuthFlowHoldActive, syncFirebaseAccountApi} from './lib/otpAuth';
 import {
   deletePostPermanent,
   ensureAndLoadUserProfile,
@@ -205,7 +206,6 @@ export default function App() {
     followingIds: [],
   });
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
-  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [activeChatPeer, setActiveChatPeer] = useState<UserProfile | null>(null);
   const [floatingChatOpen, setFloatingChatOpen] = useState(false);
   const [messagesByPeer, setMessagesByPeer] = useState<Record<number, ChatMessage[]>>({});
@@ -320,11 +320,19 @@ export default function App() {
           return;
         }
 
+        // Pause auto-login while AuthGate is mid-step (e.g., Phone Forgot Password -> New Password or Phone Signup bridge link)
+        if (isAuthFlowHoldActive()) {
+          return;
+        }
+
         try {
           await fbUser.reload().catch(() => {});
           const refreshed = auth.currentUser || fbUser;
 
-          // STRICT VERIFICATION GATE: block unverified Email+Password accounts
+          if (isAuthFlowHoldActive()) {
+            return;
+          }
+
           if (!isFirebaseUserVerified(refreshed)) {
             setPendingVerificationUser(refreshed);
             setCurrentUser(null);
@@ -332,12 +340,12 @@ export default function App() {
             return;
           }
 
-          // CRITICAL: Force-refresh JWT so request.auth.token.email_verified == true in Firestore rules!
-          await refreshed.getIdToken(true);
+          const idToken = await refreshed.getIdToken(true);
+          void syncFirebaseAccountApi(idToken, refreshed.displayName || undefined);
 
           // Auto-fetch profile, photo, cover, bio permanently from Cloud Firestore by UID
           const profile = await ensureAndLoadUserProfile(refreshed);
-          if (!mounted) return;
+          if (!mounted || isAuthFlowHoldActive()) return;
           setPendingVerificationUser(null);
           setCurrentUser(profile);
           saveAccountToVault({
@@ -438,13 +446,13 @@ export default function App() {
 
     setLoadingPosts(true);
 
-    // Presence heartbeat: mark online immediately, refresh every 45s, mark offline on unload
+    // Presence heartbeat: mark online immediately, refresh every 5 min (conserves Firestore quota), mark offline on unload
     void updatePresencePermanent(myUid, true);
     const heartbeat = window.setInterval(() => {
       if (!document.hidden) {
         void updatePresencePermanent(myUid, true);
       }
-    }, 45000);
+    }, 300000);
     const handleVisibility = () => {
       void updatePresencePermanent(myUid, !document.hidden);
     };
@@ -577,7 +585,24 @@ export default function App() {
     };
   }, [currentUser?.uid]);
 
-  // 3. REAL-TIME FIRESTORE SUBSCRIPTIONS: Friends/Follows & Direct Messages + Call History
+  // 3a. REAL-TIME FIRESTORE SUBSCRIPTION: Direct Messages + Call History (stable per UID — never tears down on profile updates!)
+  useEffect(() => {
+    const myUid = currentUser?.uid;
+    if (!myUid) {
+      setMessagesByPeer({});
+      return;
+    }
+
+    const unsubMessages = subscribeMessagesPermanent(myUid, [], (data) => {
+      setMessagesByPeer(data.messagesByPeer);
+    });
+
+    return () => {
+      unsubMessages();
+    };
+  }, [currentUser?.uid]);
+
+  // 3b. REAL-TIME FIRESTORE SUBSCRIPTION: Friends & Follows Network
   useEffect(() => {
     const myUid = currentUser?.uid;
     if (!myUid) {
@@ -588,8 +613,6 @@ export default function App() {
         suggestions: [],
         followingIds: [],
       });
-      setMessagesByPeer({});
-      setConversations([]);
       return;
     }
 
@@ -604,16 +627,49 @@ export default function App() {
       },
     );
 
-    const unsubMessages = subscribeMessagesPermanent(myUid, allUsers, (data) => {
-      setMessagesByPeer(data.messagesByPeer);
-      setConversations(data.conversations);
-    });
-
     return () => {
       unsubNetwork();
-      unsubMessages();
     };
   }, [currentUser?.uid, allUsers]);
+
+  // Derive live conversation summaries from fresh allUsers + real-time messagesByPeer
+  const conversations = useMemo<ConversationSummary[]>(() => {
+    const myUid = currentUser?.uid;
+    if (!myUid) return [];
+
+    const formatPreview = (msg: ChatMessage): string => {
+      if (msg.message_type === 'image') return msg.content ? `📷 ${msg.content}` : '📷 Photo';
+      if (msg.message_type === 'video') return msg.content ? `🎬 ${msg.content}` : '🎬 Video';
+      if (msg.message_type === 'voice') return '🎤 Voice message';
+      if (msg.message_type === 'document') return `📄 ${msg.media_name || 'Document'}`;
+      if (msg.message_type === 'location') return '📍 Shared location';
+      if (msg.message_type === 'call') return `📞 ${msg.content || 'Call'}`;
+      return msg.content;
+    };
+
+    return allUsers
+      .filter((u) => u.uid && u.uid !== myUid)
+      .map((u) => {
+        const list = messagesByPeer[u.id] || [];
+        const last = list.length > 0 ? list[list.length - 1] : null;
+        let unreadCount = 0;
+        for (const m of list) {
+          if (m.receiver_uid === myUid && !m.read) unreadCount += 1;
+        }
+        return {
+          user: u,
+          last_message: last ? formatPreview(last) : null,
+          last_message_at: last?.created_at || null,
+          last_sender_id: last?.sender_id || null,
+          unread_count: unreadCount,
+        };
+      })
+      .sort((a, b) => {
+        const ta = a.last_message_at ? new Date(a.last_message_at).getTime() : 0;
+        const tb = b.last_message_at ? new Date(b.last_message_at).getTime() : 0;
+        return tb - ta;
+      });
+  }, [allUsers, messagesByPeer, currentUser?.uid]);
 
   // Keep activeChatPeer synced with fresh Firestore profile updates
   useEffect(() => {
@@ -623,6 +679,22 @@ export default function App() {
       setActiveChatPeer(fresh);
     }
   }, [allUsers, activeChatPeer]);
+
+  // Auto-mark messages as Seen in real time whenever new messages arrive in the currently open chat
+  useEffect(() => {
+    if (!currentUser?.uid) return;
+    const isChatVisible = appView === 'messages' || floatingChatOpen;
+    if (!isChatVisible) return;
+    const visiblePeer = activeChatPeer || (appView === 'messages' && !activeGroupId ? conversations[0]?.user : null);
+    if (!visiblePeer) return;
+    const list = messagesByPeer[visiblePeer.id] || [];
+    const unreadDocIds = list
+      .filter((m) => m.receiver_uid === currentUser.uid && !m.read && m.docId)
+      .map((m) => m.docId!);
+    if (unreadDocIds.length > 0) {
+      void markMessagesReadPermanent(unreadDocIds);
+    }
+  }, [currentUser?.uid, activeChatPeer, activeGroupId, conversations, appView, floatingChatOpen, messagesByPeer]);
 
   // Real-time blocked & suspended UID sets (hides blocked/suspended people & posts instantly)
   const myBlockedUids = useMemo(
@@ -951,6 +1023,7 @@ export default function App() {
       setGlobalError('Both accounts must be verified to place a live Audio or Video call.');
       return;
     }
+    requestCallNotificationPermission();
     setIncomingCall(null);
     setAcceptedCall(null);
     setOutgoingCallTarget({peer, type});

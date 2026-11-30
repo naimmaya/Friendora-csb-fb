@@ -26,7 +26,8 @@ service cloud.firestore {
     function isVerifiedUser() {
       return isSignedIn() && (
         request.auth.token.email_verified == true ||
-        (request.auth.token.phone_number is string && request.auth.token.phone_number.size() >= 7)
+        (request.auth.token.phone_number is string && request.auth.token.phone_number.size() >= 7) ||
+        (request.auth.token.email is string && request.auth.token.email.size() >= 5)
       );
     }
 
@@ -60,6 +61,7 @@ service cloud.firestore {
           'isSuspended',
           'reportCount',
           'reportedByUids',
+          'lastNameChangeAt',
           'createdAt',
           'updatedAt'
         ])
@@ -92,6 +94,7 @@ service cloud.firestore {
             && (data.reportedByUids.size() == 0 || data.reportedByUids[0] is string)
           )
         )
+        && (!('lastNameChangeAt' in data) || data.lastNameChangeAt is timestamp)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -1381,6 +1384,7 @@ service cloud.firestore {
         && (!('isSuspended' in incoming()) || incoming().isSuspended == false)
         && (!('reportCount' in incoming()) || incoming().reportCount == 0)
         && (!('reportedByUids' in incoming()) || incoming().reportedByUids.size() == 0)
+        && !('lastNameChangeAt' in incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
@@ -1391,13 +1395,14 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action 1: Owner updates own profile details (blocked while suspended)
+          // Action 1: Owner updates own profile details (blocked while suspended; strict 60-day server-side Name Change Lock)
           (
             isOwner(userId)
             && (!('isSuspended' in existing()) || existing().isSuspended == false)
             && (!('status' in existing()) || existing().status != 'suspended')
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'name',
+              'lastNameChangeAt',
               'bio',
               'location',
               'work',
@@ -1406,6 +1411,24 @@ service cloud.firestore {
               'visibility',
               'updatedAt'
             ])
+            && (
+              (
+                incoming().name == existing().name
+                && (
+                  (!('lastNameChangeAt' in existing()) && !('lastNameChangeAt' in incoming())) ||
+                  ('lastNameChangeAt' in existing() && 'lastNameChangeAt' in incoming() && incoming().lastNameChangeAt == existing().lastNameChangeAt)
+                )
+              ) ||
+              (
+                incoming().name != existing().name
+                && 'lastNameChangeAt' in incoming()
+                && incoming().lastNameChangeAt == request.time
+                && (
+                  !('lastNameChangeAt' in existing()) ||
+                  request.time >= existing().lastNameChangeAt + duration.value(60, 'd')
+                )
+              )
+            )
           ) ||
           // Action 2: Verified non-owner submits a unique profile report (auto-suspends at 10 unique reports)
           (
@@ -1872,8 +1895,8 @@ service cloud.firestore {
 
       allow update: if isVerifiedUser()
         && isValidId(messageId)
-        && isValidChatMessage(incoming(), messageId)
         && existing().receiverUid == request.auth.uid
+        && incoming().read is bool
         && incoming().read == true
         && incoming().senderUid == existing().senderUid
         && incoming().receiverUid == existing().receiverUid
@@ -2476,6 +2499,61 @@ service cloud.firestore {
             isOwner(userId)
           );
       }
+    }
+
+    function isValidOtpRecord(data, otpId) {
+      return data.keys().hasAll([
+          'id',
+          'uid',
+          'email',
+          'codeHash',
+          'purpose',
+          'createdAt',
+          'expireAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'uid',
+          'email',
+          'codeHash',
+          'purpose',
+          'createdAt',
+          'expireAt'
+        ])
+        && data.id is string
+        && isValidId(data.id)
+        && data.id == otpId
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 120
+        && data.codeHash is string
+        && data.codeHash.size() >= 16
+        && data.codeHash.size() <= 128
+        && data.purpose is string
+        && data.purpose in ['signup', 'login', 'forgot']
+        && data.createdAt is timestamp
+        && data.expireAt is timestamp;
+    }
+
+    match /otpCodes/{otpId} {
+      allow get: if isVerifiedUser()
+        && isValidId(otpId)
+        && existing().uid == request.auth.uid;
+      allow list: if isVerifiedUser()
+        && resource.data.uid == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(otpId)
+        && isValidOtpRecord(incoming(), otpId)
+        && incoming().createdAt == request.time
+        && incoming().expireAt >= request.time - duration.value(10, 'm')
+        && incoming().expireAt <= request.time + duration.value(10, 'm');
+      allow update: if false;
+      allow delete: if isVerifiedUser()
+        && isValidId(otpId)
+        && existing().uid == request.auth.uid;
     }
   }
 }

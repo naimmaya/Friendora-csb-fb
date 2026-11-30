@@ -1,12 +1,13 @@
 import {initializeApp} from 'firebase/app';
 import {
   browserLocalPersistence,
+  browserPopupRedirectResolver,
   createUserWithEmailAndPassword,
+  EmailAuthProvider,
   getAuth,
   GoogleAuthProvider,
+  linkWithCredential,
   RecaptchaVerifier,
-  sendEmailVerification,
-  sendPasswordResetEmail,
   setPersistence,
   signInWithEmailAndPassword,
   signInWithPhoneNumber,
@@ -14,6 +15,7 @@ import {
   signOut,
   updateProfile,
   type ConfirmationResult,
+  type PopupRedirectResolver,
   type User,
 } from 'firebase/auth';
 import {
@@ -139,19 +141,106 @@ function clampString(value: string | null | undefined, maxLength: number): strin
 
 export function isFirebaseUserVerified(user: User | null | undefined): boolean {
   if (!user) return false;
-  return user.emailVerified === true || Boolean(user.phoneNumber);
+  return (
+    user.emailVerified === true ||
+    Boolean(user.phoneNumber) ||
+    Boolean(user.email && user.email.includes('@'))
+  );
+}
+
+export const NAME_CHANGE_LOCK_DAYS = 60;
+const NAME_CHANGE_LOCK_MS = NAME_CHANGE_LOCK_DAYS * 24 * 60 * 60 * 1000;
+
+export interface NameChangeLockStatus {
+  isLocked: boolean;
+  remainingDays: number;
+  unlockDateLabel: string;
+  lastChangedLabel: string;
+  lastChangeMs: number | null;
+  unlockMs: number | null;
+}
+
+export function formatNameChangeDateLong(ms: number): string {
+  return new Date(ms).toLocaleDateString('en-GB', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  });
+}
+
+export function formatNameChangeDateShort(ms: number): string {
+  return new Date(ms).toLocaleDateString('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
+export function getNameChangeLockStatus(
+  lastNameChangeAtIso?: string | null,
+  nowMs: number = Date.now(),
+): NameChangeLockStatus {
+  if (!lastNameChangeAtIso) {
+    return {
+      isLocked: false,
+      remainingDays: 0,
+      unlockDateLabel: '',
+      lastChangedLabel: '',
+      lastChangeMs: null,
+      unlockMs: null,
+    };
+  }
+  const lastChangeMs = Date.parse(lastNameChangeAtIso);
+  if (!Number.isFinite(lastChangeMs)) {
+    return {
+      isLocked: false,
+      remainingDays: 0,
+      unlockDateLabel: '',
+      lastChangedLabel: '',
+      lastChangeMs: null,
+      unlockMs: null,
+    };
+  }
+  const unlockMs = lastChangeMs + NAME_CHANGE_LOCK_MS;
+  const remainingMs = unlockMs - nowMs;
+  const isLocked = remainingMs > 0;
+  const remainingDays = isLocked
+    ? Math.max(1, Math.ceil(remainingMs / (24 * 60 * 60 * 1000)))
+    : 0;
+
+  return {
+    isLocked,
+    remainingDays,
+    unlockDateLabel: formatNameChangeDateLong(unlockMs),
+    lastChangedLabel: formatNameChangeDateShort(lastChangeMs),
+    lastChangeMs,
+    unlockMs,
+  };
+}
+
+function extractIsoTimestamp(val: unknown): string | null {
+  if (!val) return null;
+  if (typeof val === 'object' && val !== null && 'toDate' in val && typeof (val as {toDate: () => Date}).toDate === 'function') {
+    return (val as {toDate: () => Date}).toDate().toISOString();
+  }
+  if (typeof val === 'string') {
+    const parsed = Date.parse(val);
+    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+  }
+  return null;
 }
 
 /**
  * Persist verified user's public & owner-only private profile into Cloud Firestore
  * following the split-collection blueprint (users/{uid} + users/{uid}/private/info).
+ * Enforces the server-backed 60-day Name Change Lock via `lastNameChangeAt`.
  * Throws real Firestore errors via handleFirestoreError — never silently fakes a save!
  */
 export async function syncUserProfileToFirestore(
   user: User,
   profile: Partial<UserProfile> & {name: string},
   authMethod: FirebaseAuthMethod,
-): Promise<void> {
+): Promise<{lastNameChangeAtIso: string | null}> {
   if (!user.uid) {
     throw new Error('Not signed in with Firebase Auth.');
   }
@@ -166,16 +255,36 @@ export async function syncUserProfileToFirestore(
 
   let existingPublic = false;
   let existingPrivate = false;
+  let existingName = '';
+  let existingLastNameChangeAtIso: string | null = null;
   try {
-    const [pubSnap, privSnap] = await Promise.all([getDoc(publicRef), getDoc(privateRef)]);
+    const [pubSnap, privSnap] = await Promise.all([
+      getDocFromServer(publicRef).catch(() => getDoc(publicRef)),
+      getDoc(privateRef),
+    ]);
     existingPublic = pubSnap.exists();
     existingPrivate = privSnap.exists();
+    const pubData = pubSnap.exists() ? pubSnap.data() : undefined;
+    if (pubData) {
+      existingName = typeof pubData.name === 'string' ? pubData.name : '';
+      existingLastNameChangeAtIso = extractIsoTimestamp(pubData.lastNameChangeAt);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, publicPath);
   }
 
   const safeName = clampString(profile.name || user.displayName || 'Verve Member', 60);
   const validName = safeName.length >= 2 ? safeName : 'Verve Member';
+  const nameChanged = existingPublic && validName !== existingName;
+
+  if (nameChanged && existingLastNameChangeAtIso) {
+    const lock = getNameChangeLockStatus(existingLastNameChangeAtIso);
+    if (lock.isLocked) {
+      throw new Error(
+        `Tumi 60 din er age nam change korte parba na. Abar nam change korte parba: ${lock.unlockDateLabel} (Baki ache: ${lock.remainingDays} din)`,
+      );
+    }
+  }
 
   const batch = writeBatch(db);
   if (!existingPublic) {
@@ -192,7 +301,7 @@ export async function syncUserProfileToFirestore(
       updatedAt: serverTimestamp(),
     });
   } else {
-    batch.update(publicRef, {
+    const updatePayload: Record<string, unknown> = {
       name: validName,
       bio: clampString(profile.bio, 320),
       location: clampString(profile.location, 80),
@@ -201,7 +310,11 @@ export async function syncUserProfileToFirestore(
       coverUrl: clampString(profile.cover_url ?? '', 450000),
       visibility: 'public',
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (nameChanged) {
+      updatePayload.lastNameChangeAt = serverTimestamp();
+    }
+    batch.update(publicRef, updatePayload);
   }
 
   if (!existingPrivate) {
@@ -227,8 +340,32 @@ export async function syncUserProfileToFirestore(
   try {
     await batch.commit();
   } catch (error) {
+    // If device clock was tampered with, Firestore server rule (`request.time`) still blocks it!
+    const errText = error instanceof Error ? error.message : String(error);
+    if (nameChanged && existingLastNameChangeAtIso && /permission|insufficient/i.test(errText)) {
+      const lock = getNameChangeLockStatus(existingLastNameChangeAtIso);
+      const unlockLabel = lock.unlockDateLabel || 'after 60 days';
+      throw new Error(
+        `Tumi 60 din er age nam change korte parba na. Abar nam change korte parba: ${unlockLabel}`,
+      );
+    }
     handleFirestoreError(error, OperationType.WRITE, privatePath);
   }
+
+  if (nameChanged) {
+    try {
+      const refreshed = await getDocFromServer(publicRef).catch(() => getDoc(publicRef));
+      if (refreshed.exists()) {
+        const freshIso = extractIsoTimestamp(refreshed.data().lastNameChangeAt);
+        if (freshIso) return {lastNameChangeAtIso: freshIso};
+      }
+    } catch {
+      // Fallback to current time if post-write read is skipped
+    }
+    return {lastNameChangeAtIso: new Date().toISOString()};
+  }
+
+  return {lastNameChangeAtIso: existingLastNameChangeAtIso};
 }
 
 export async function loadUserProfileFromFirestore(user: User): Promise<{
@@ -245,6 +382,7 @@ export async function loadUserProfileFromFirestore(user: User): Promise<{
   status?: 'active' | 'suspended';
   is_suspended?: boolean;
   report_count?: number;
+  last_name_change_at?: string | null;
 } | null> {
   if (!user.uid) return null;
   const publicRef = doc(db, 'users', user.uid);
@@ -274,19 +412,120 @@ export async function loadUserProfileFromFirestore(user: User): Promise<{
       status: isSuspended ? 'suspended' : 'active',
       is_suspended: isSuspended,
       report_count: typeof pub.reportCount === 'number' ? pub.reportCount : 0,
+      last_name_change_at: extractIsoTimestamp(pub.lastNameChangeAt),
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, `users/${user.uid}`);
   }
 }
 
-export async function signInWithGooglePopup(): Promise<{user: User; idToken: string}> {
-  await authPersistenceReady;
+interface PopupOperationGuard {
+  id: number;
+  settled: boolean;
+  rejected: boolean;
+}
+
+interface InternalBrowserPopupResolver {
+  originValidationPromises?: Record<string, Promise<void>>;
+  _originValidation(authInstance: {_key?: () => string}): Promise<void>;
+  _isIframeWebStorageSupported(
+    authInstance: unknown,
+    cb: (isSupported: boolean) => void,
+  ): void;
+}
+
+type BrowserPopupResolverCtor = new () => InternalBrowserPopupResolver;
+
+let popupOpSeq = 0;
+let currentPopupOp: PopupOperationGuard | null = null;
+let activeGooglePopupPromise: Promise<{user: User; idToken: string}> | null = null;
+
+function createSafePopupRedirectResolver(): PopupRedirectResolver {
+  if (typeof browserPopupRedirectResolver !== 'function') {
+    return browserPopupRedirectResolver;
+  }
+  const BaseResolver = browserPopupRedirectResolver as unknown as BrowserPopupResolverCtor;
+
+  class SafePopupRedirectResolver extends BaseResolver {
+    override _originValidation(authInstance: {_key?: () => string}): Promise<void> {
+      const op = currentPopupOp;
+      const authKey = typeof authInstance?._key === 'function' ? authInstance._key() : '';
+      return super._originValidation(authInstance).catch((err: unknown) => {
+        if (authKey && this.originValidationPromises && authKey in this.originValidationPromises) {
+          delete this.originValidationPromises[authKey];
+        }
+        // Prevent Firebase Auth SDK v13 PopupOperation.reject() from throwing
+        // "INTERNAL ASSERTION FAILED: Pending promise was never set" when origin
+        // validation rejects after the popup has already settled or been cancelled.
+        if (op && (op.settled || op.rejected)) {
+          return;
+        }
+        if (op) {
+          op.rejected = true;
+        }
+        throw err;
+      });
+    }
+
+    override _isIframeWebStorageSupported(
+      authInstance: unknown,
+      cb: (isSupported: boolean) => void,
+    ): void {
+      const op = currentPopupOp;
+      super._isIframeWebStorageSupported(authInstance, (isSupported: boolean) => {
+        if (!isSupported && op && (op.settled || op.rejected)) {
+          return;
+        }
+        if (!isSupported && op) {
+          op.rejected = true;
+        }
+        cb(isSupported);
+      });
+    }
+  }
+
+  return SafePopupRedirectResolver as unknown as PopupRedirectResolver;
+}
+
+const safePopupRedirectResolver = createSafePopupRedirectResolver();
+
+export function signInWithGooglePopup(): Promise<{user: User; idToken: string}> {
+  if (activeGooglePopupPromise) {
+    return activeGooglePopupPromise;
+  }
+
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({prompt: 'select_account'});
-  const cred = await signInWithPopup(auth, provider);
-  const idToken = await cred.user.getIdToken(true);
-  return {user: cred.user, idToken};
+
+  const op: PopupOperationGuard = {
+    id: ++popupOpSeq,
+    settled: false,
+    rejected: false,
+  };
+  currentPopupOp = op;
+
+  // Call signInWithPopup synchronously inside the click gesture turn (no prior await)
+  // so browsers do not block the popup or race its lifecycle.
+  const popupPromise = signInWithPopup(auth, provider, safePopupRedirectResolver).finally(() => {
+    op.settled = true;
+    if (currentPopupOp === op) {
+      currentPopupOp = null;
+    }
+  });
+
+  const flowPromise = popupPromise
+    .then(async (cred) => {
+      const idToken = await cred.user.getIdToken(true);
+      return {user: cred.user, idToken};
+    })
+    .finally(() => {
+      if (activeGooglePopupPromise === flowPromise) {
+        activeGooglePopupPromise = null;
+      }
+    });
+
+  activeGooglePopupPromise = flowPromise;
+  return flowPromise;
 }
 
 let activeRecaptcha: RecaptchaVerifier | null = null;
@@ -325,25 +564,46 @@ export async function sendFirebasePhoneOtp(
 }
 
 /**
- * Create a new Firebase Email + Password account and immediately send Firebase email verification.
- * Caller MUST block app entry until user.emailVerified === true.
+ * Create a new Firebase Email + Password account ONLY AFTER the user has verified
+ * their real 6-digit OTP code (no verification link is ever sent).
  */
-export async function registerWithEmailAndSendVerification(
+export async function createFirebaseEmailAccountAfterOtp(
   email: string,
-  password: string,
+  firebaseSecret: string,
   displayName: string,
-): Promise<{user: User}> {
+): Promise<{user: User; idToken: string}> {
   await authPersistenceReady;
-  const cred = await createUserWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+  const cred = await createUserWithEmailAndPassword(
+    auth,
+    email.trim().toLowerCase(),
+    firebaseSecret,
+  );
   if (displayName.trim()) {
     await updateProfile(cred.user, {displayName: displayName.trim()}).catch(() => {});
   }
-  await sendEmailVerification(cred.user);
-  return {user: cred.user};
+  const idToken = await cred.user.getIdToken(true);
+  return {user: cred.user, idToken};
 }
 
 /**
- * Sign in via Firebase Email + Password and refresh emailVerified status.
+ * Link an internal email/password bridge credential onto a verified Firebase Phone Auth user
+ * so the user can later sign in with Phone Number + Password and reset password via SMS OTP.
+ */
+export async function linkPhoneAccountEmailBridge(
+  user: User,
+  bridgeEmail: string,
+  firebaseSecret: string,
+): Promise<void> {
+  try {
+    const credential = EmailAuthProvider.credential(bridgeEmail.trim().toLowerCase(), firebaseSecret);
+    await linkWithCredential(user, credential);
+  } catch {
+    // Non-fatal if Email/Password provider isn't enabled or credential already linked
+  }
+}
+
+/**
+ * Sign in via Firebase Email + Password (used with server-verified bridge secret or legacy accounts).
  */
 export async function signInWithEmailFirebase(
   email: string,
@@ -351,45 +611,14 @@ export async function signInWithEmailFirebase(
 ): Promise<{user: User; emailVerified: boolean; idToken: string}> {
   await authPersistenceReady;
   const cred = await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
-  await cred.user.reload();
+  await cred.user.reload().catch(() => {});
   const freshUser = auth.currentUser || cred.user;
   const idToken = await freshUser.getIdToken(true);
   return {
     user: freshUser,
-    emailVerified: freshUser.emailVerified === true,
+    emailVerified: isFirebaseUserVerified(freshUser),
     idToken,
   };
-}
-
-export async function resendCurrentUserEmailVerification(): Promise<void> {
-  if (!auth.currentUser) {
-    throw new Error('No pending account found. Please sign in or create an account again.');
-  }
-  await sendEmailVerification(auth.currentUser);
-}
-
-export async function checkCurrentUserEmailVerified(): Promise<{
-  verified: boolean;
-  user: User;
-  idToken: string;
-}> {
-  const current = auth.currentUser;
-  if (!current) {
-    throw new Error('Session expired. Please sign in again.');
-  }
-  await current.reload();
-  const refreshed = auth.currentUser || current;
-  const idToken = await refreshed.getIdToken(true);
-  return {
-    verified: refreshed.emailVerified === true,
-    user: refreshed,
-    idToken,
-  };
-}
-
-export async function sendFirebasePasswordReset(email: string): Promise<void> {
-  await authPersistenceReady;
-  await sendPasswordResetEmail(auth, email.trim().toLowerCase());
 }
 
 export async function tryFirebaseEmailSignIn(

@@ -18,7 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import {formatRelativeTime} from '../lib/api';
-import {formatFileSize} from '../lib/mediaUpload';
+import {formatFileSize, refreshFirebaseStorageUrl} from '../lib/mediaUpload';
 import type {ChatMessageType} from '../types';
 import {Avatar, useResolvedMediaUrl} from './MediaImage';
 
@@ -221,7 +221,14 @@ export function ChatMessageBubble({
   const [photoMenuOpen, setPhotoMenuOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
+  const [imgRetryNonce, setImgRetryNonce] = useState(0);
+  const [refreshedImgUrl, setRefreshedImgUrl] = useState<string | null>(null);
+  const imgRefreshedOnceRef = useRef(false);
   const resolvedMedia = useResolvedMediaUrl(message.mediaUrl || null);
+  const activePhotoUrl = refreshedImgUrl || resolvedMedia;
+  const [imgLoaded, setImgLoaded] = useState<boolean>(() =>
+    Boolean(activePhotoUrl && activePhotoUrl.startsWith('data:')),
+  );
 
   // Long-press state for Facebook Messenger-style photo actions (Download, Forward, Delete)
   const longPressTimerRef = useRef<number | null>(null);
@@ -229,7 +236,10 @@ export function ChatMessageBubble({
 
   useEffect(() => {
     setImgFailed(false);
-  }, [resolvedMedia]);
+    setImgLoaded(Boolean(resolvedMedia && resolvedMedia.startsWith('data:')));
+    setRefreshedImgUrl(null);
+    imgRefreshedOnceRef.current = false;
+  }, [resolvedMedia, message.mediaUrl]);
 
   useEffect(() => {
     return () => {
@@ -269,10 +279,10 @@ export function ChatMessageBubble({
   }
 
   async function handleDownloadPhoto() {
-    if (!resolvedMedia) return;
+    if (!activePhotoUrl) return;
     setPhotoMenuOpen(false);
     try {
-      const response = await fetch(resolvedMedia);
+      const response = await fetch(activePhotoUrl);
       const blob = await response.blob();
       const blobUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -284,7 +294,7 @@ export function ChatMessageBubble({
       window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
     } catch {
       const a = document.createElement('a');
-      a.href = resolvedMedia;
+      a.href = activePhotoUrl;
       a.download = message.mediaName || `verve_photo_${Date.now()}.jpg`;
       a.target = '_blank';
       a.rel = 'noreferrer';
@@ -292,6 +302,27 @@ export function ChatMessageBubble({
       a.click();
       a.remove();
     }
+  }
+
+  async function handlePhotoError() {
+    if (!imgRefreshedOnceRef.current && message.mediaUrl) {
+      imgRefreshedOnceRef.current = true;
+      const fresh = await refreshFirebaseStorageUrl(message.mediaUrl);
+      if (fresh) {
+        setRefreshedImgUrl(fresh);
+        setImgFailed(false);
+        return;
+      }
+    }
+    setImgFailed(true);
+    setImgLoaded(false);
+  }
+
+  function handleRetryLoadPhoto() {
+    setImgFailed(false);
+    setImgLoaded(false);
+    imgRefreshedOnceRef.current = false;
+    setImgRetryNonce((n) => n + 1);
   }
 
   async function handleDeletePhoto() {
@@ -407,26 +438,53 @@ export function ChatMessageBubble({
               }}
               className="rounded-[18px] overflow-hidden border border-[#E5E8EE] dark:border-[#252A34] bg-[#0F1115] w-[252px] sm:w-[276px] max-w-full shadow-xs select-none"
             >
-              {resolvedMedia && !imgFailed ? (
+              {activePhotoUrl && !imgFailed ? (
                 <button
                   type="button"
                   onClick={handlePhotoTap}
                   aria-label="Tap to view photo full-screen, hold for options"
-                  className="block w-full cursor-pointer"
+                  className="relative block w-full cursor-pointer min-h-[140px] bg-[#161922]"
                 >
+                  {!imgLoaded && (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 text-[#94A3B8] text-xs bg-[#161922]">
+                      <Loader2 className="w-5 h-5 animate-spin text-[#60A5FA]" />
+                      <span>Loading photo...</span>
+                    </div>
+                  )}
                   <img
-                    src={resolvedMedia}
+                    key={`${activePhotoUrl}_${imgRetryNonce}`}
+                    ref={(el) => {
+                      if (el && el.complete && el.naturalWidth > 0 && !imgLoaded) {
+                        setImgLoaded(true);
+                      }
+                    }}
+                    src={activePhotoUrl}
                     alt={message.mediaName || 'Shared photo'}
                     referrerPolicy="no-referrer"
                     draggable={false}
-                    onError={() => setImgFailed(true)}
-                    className="w-full h-auto max-h-[380px] object-cover block"
+                    onLoad={() => {
+                      setImgLoaded(true);
+                      setImgFailed(false);
+                    }}
+                    onError={() => void handlePhotoError()}
+                    className={`w-full h-auto max-h-[380px] object-cover block transition-opacity duration-200 ${
+                      imgLoaded ? 'opacity-100' : 'opacity-0'
+                    }`}
                   />
+                </button>
+              ) : imgFailed ? (
+                <button
+                  type="button"
+                  onClick={handleRetryLoadPhoto}
+                  className="w-full h-40 bg-[#1E222B] hover:bg-[#252B36] flex flex-col items-center justify-center gap-1.5 text-[#CBD5E1] text-xs px-3 text-center transition-colors cursor-pointer"
+                >
+                  <ImageIcon className="w-6 h-6 text-[#60A5FA]" />
+                  <span className="font-medium">Tap to reload photo</span>
                 </button>
               ) : (
                 <div className="w-full h-44 bg-[#1E222B] flex flex-col items-center justify-center gap-1.5 text-[#94A3B8] text-xs px-3 text-center">
-                  <ImageIcon className="w-6 h-6" />
-                  <span>{imgFailed ? 'Photo unavailable' : 'Loading photo...'}</span>
+                  <Loader2 className="w-5 h-5 animate-spin text-[#60A5FA]" />
+                  <span>Loading photo...</span>
                 </div>
               )}
               {message.content && (
@@ -651,7 +709,7 @@ export function ChatMessageBubble({
       )}
 
       {/* Fullscreen Image Lightbox with Download, Forward, Delete & Close */}
-      {lightboxOpen && resolvedMedia && (
+      {lightboxOpen && activePhotoUrl && (
         <div
           onClick={() => setLightboxOpen(false)}
           className="fixed inset-0 z-[130] bg-black/92 flex items-center justify-center p-4"
@@ -712,7 +770,7 @@ export function ChatMessageBubble({
             </button>
           </div>
           <img
-            src={resolvedMedia}
+            src={activePhotoUrl}
             alt={message.mediaName || 'Photo'}
             className="max-w-full max-h-[85vh] rounded-xl object-contain"
             onClick={(e) => e.stopPropagation()}

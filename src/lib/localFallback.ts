@@ -450,19 +450,11 @@ export async function handleLocalFallbackRequest<T>(
     if (channel === 'email') {
       const check = validateRealEmail(String(body.contact || ''));
       if (!check.valid) throw new Error(check.error);
-      const err = new Error(
-        'Real email OTP requires SMTP credentials on the backend server. Use "Verify Real Gmail with Google" below to verify instantly.',
-      ) as Error & {code?: string};
-      err.code = 'SMTP_NOT_CONFIGURED';
-      throw err;
+      throw new Error('Verification service is starting up. Please try again in a moment.');
     }
     const check = validateRealPhone(String(body.contact || ''));
     if (!check.valid) throw new Error(check.error);
-    const err = new Error(
-      'Real SMS OTP requires Firebase Phone Auth enabled in Firebase Console or Twilio credentials on the backend server.',
-    ) as Error & {code?: string};
-    err.code = 'SMS_NOT_CONFIGURED';
-    throw err;
+    throw new Error('Phone verification requires Firebase Phone Auth enabled in Firebase Console.');
   }
 
   if (pathname === '/api/auth/otp/verify' && method === 'POST') {

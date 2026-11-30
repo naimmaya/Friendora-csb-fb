@@ -25,6 +25,7 @@ import {
   Lock,
   LogIn,
   LogOut,
+  Mail,
   MessageCircle,
   Moon,
   Newspaper,
@@ -51,6 +52,7 @@ import {
 } from '../lib/firebase';
 import {ensureAndLoadUserProfile} from '../lib/firestoreStore';
 import type {AppView, SettingsSection, UserProfile} from '../types';
+import {ContactFormCard} from './ContactFormCard';
 import {Avatar} from './MediaImage';
 
 interface MenuViewProps {
@@ -204,6 +206,7 @@ export function MenuView({
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [switchOpen, setSwitchOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
+  const [contactOpen, setContactOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(true);
   const [copiedInvite, setCopiedInvite] = useState(false);
 
@@ -784,6 +787,44 @@ export function MenuView({
           No shortcuts match &ldquo;{searchTerm}&rdquo;.
         </div>
       )}
+
+      {/* Contact Us (EmailJS) Card */}
+      <div className="bg-white dark:bg-[#16191F] border border-[#E5E8EE] dark:border-[#252A34] shadow-[0_1px_2px_rgba(15,23,42,0.04)] rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setContactOpen((prev) => !prev)}
+          className="w-full px-4 py-3.5 flex items-center justify-between gap-3 hover:bg-[#F8FAFC] dark:hover:bg-[#1E222B] transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-3">
+            <span className="w-9 h-9 rounded-full bg-[#EFF6FF] dark:bg-[#1E3A8A]/40 text-[#1877F2] dark:text-[#60A5FA] flex items-center justify-center shrink-0">
+              <Mail className="w-4.5 h-4.5" />
+            </span>
+            <div className="text-left">
+              <p className="font-display font-semibold text-[15px] text-[#0F172A] dark:text-white">
+                Contact Us &amp; Support
+              </p>
+              <p className="text-xs text-[#64748B] dark:text-[#94A3B8]">
+                Send us a message directly via email
+              </p>
+            </div>
+          </div>
+          {contactOpen ? (
+            <ChevronUp className="w-5 h-5 text-[#64748B] dark:text-[#94A3B8] shrink-0" />
+          ) : (
+            <ChevronDown className="w-5 h-5 text-[#64748B] dark:text-[#94A3B8] shrink-0" />
+          )}
+        </button>
+
+        {contactOpen && (
+          <div className="px-4 pb-4 pt-3 border-t border-[#E5E8EE] dark:border-[#252A34]">
+            <ContactFormCard
+              defaultName={currentUser.name}
+              defaultEmail={currentUser.email || ''}
+              compact
+            />
+          </div>
+        )}
+      </div>
 
       {/* Expandable "Settings & privacy" Section (matching bottom of screenshot) */}
       <div className="pt-2 border-t border-[#E5E8EE] dark:border-[#252A34] space-y-2">

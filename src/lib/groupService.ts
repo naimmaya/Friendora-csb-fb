@@ -340,47 +340,56 @@ export async function sendGroupMessagePermanent(params: {
   );
 
   try {
-    await setDoc(doc(db, 'groups', params.groupId, 'messages', msgId), {
-      id: msgId,
-      groupId: params.groupId,
-      senderUid: params.sender.uid,
-      senderName,
-      senderAvatar,
-      content: cleanContent,
-      messageType,
-      mediaUrl,
-      mediaName,
-      mediaSize,
-      voiceDurationSec,
-      locationLat,
-      locationLng,
-      locationLabel,
-      callType,
-      callDurationSec,
-      callJoinedCount,
-      createdAt: serverTimestamp(),
-    });
+    await Promise.race([
+      setDoc(doc(db, 'groups', params.groupId, 'messages', msgId), {
+        id: msgId,
+        groupId: params.groupId,
+        senderUid: params.sender.uid,
+        senderName,
+        senderAvatar,
+        content: cleanContent,
+        messageType,
+        mediaUrl,
+        mediaName,
+        mediaSize,
+        voiceDurationSec,
+        locationLat,
+        locationLng,
+        locationLabel,
+        callType,
+        callDurationSec,
+        callJoinedCount,
+        createdAt: serverTimestamp(),
+      }),
+      new Promise<never>((_, reject) => {
+        window.setTimeout(() => {
+          reject(
+            new Error(
+              'Group message timed out (Firestore write limit or slow network). Tap Retry.',
+            ),
+          );
+        }, 12000);
+      }),
+    ]);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `groups/${params.groupId}/messages/${msgId}`);
   }
 
-  // Update group lastMessage preview (Action 2 in rules)
+  // Update group lastMessage preview asynchronously (never blocks Send button!)
   const preview = summarizeGroupPreview({
     content: cleanContent,
     messageType,
     mediaName,
     locationLabel,
   });
-  try {
-    await updateDoc(doc(db, 'groups', params.groupId), {
-      lastMessage: clamp(preview, 240),
-      lastSenderName: senderName,
-      lastMessageAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch {
+  void updateDoc(doc(db, 'groups', params.groupId), {
+    lastMessage: clamp(preview, 240),
+    lastSenderName: senderName,
+    lastMessageAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }).catch(() => {
     // Message already saved
-  }
+  });
 
   return {
     id: msgId,

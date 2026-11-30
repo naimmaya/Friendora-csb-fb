@@ -161,6 +161,7 @@ export function mapPublicUserDoc(uid: string, data: Record<string, unknown>): Us
     status: isSuspended ? 'suspended' : 'active',
     is_suspended: isSuspended,
     report_count: typeof data.reportCount === 'number' ? data.reportCount : 0,
+    last_name_change_at: data.lastNameChangeAt ? tsToIso(data.lastNameChangeAt) : null,
   };
 }
 
@@ -185,16 +186,19 @@ export async function ensureAndLoadUserProfile(
         ? 'google'
         : 'email_otp');
 
+  const visibleFbEmail =
+    fbUser.email && !fbUser.email.endsWith('@verve-auth.app') ? fbUser.email : null;
+
   if (!existing) {
     const resolvedName =
-      clamp(initialOverrides?.name || fbUser.displayName || fbUser.email?.split('@')[0] || 'Verve Member', 60) ||
+      clamp(initialOverrides?.name || fbUser.displayName || visibleFbEmail?.split('@')[0] || 'Verve Member', 60) ||
       'Verve Member';
     const validName = resolvedName.length >= 2 ? resolvedName : 'Verve Member';
     const initialProfile: UserProfile = {
       id: uidToNumericId(fbUser.uid),
       uid: fbUser.uid,
       name: validName,
-      email: fbUser.email || initialOverrides?.email || null,
+      email: visibleFbEmail || initialOverrides?.email || null,
       phone: fbUser.phoneNumber || initialOverrides?.phone || null,
       bio: clamp(initialOverrides?.bio, 320),
       location: clamp(initialOverrides?.location, 80),
@@ -212,7 +216,10 @@ export async function ensureAndLoadUserProfile(
     id: uidToNumericId(fbUser.uid),
     uid: fbUser.uid,
     name: existing.name || fbUser.displayName || 'Verve Member',
-    email: existing.email || fbUser.email || null,
+    email:
+      (existing.email && !existing.email.endsWith('@verve-auth.app') ? existing.email : null) ||
+      visibleFbEmail ||
+      null,
     phone: existing.phone || fbUser.phoneNumber || null,
     bio: existing.bio || '',
     location: existing.location || '',
@@ -224,6 +231,7 @@ export async function ensureAndLoadUserProfile(
     status: existing.is_suspended || existing.status === 'suspended' ? 'suspended' : 'active',
     is_suspended: Boolean(existing.is_suspended || existing.status === 'suspended'),
     report_count: existing.report_count ?? 0,
+    last_name_change_at: existing.last_name_change_at ?? null,
   };
 
   // Ensure legacy docs created before `visibility: 'public'` are upgraded silently (skip if suspended)
@@ -271,7 +279,7 @@ export async function saveUserProfilePermanent(
       : 'email_otp';
 
   // 1. Write to Cloud Firestore FIRST (throws real error if Firestore rejects!)
-  await syncUserProfileToFirestore(
+  const syncResult = await syncUserProfileToFirestore(
     fbUser,
     {
       name: cleanName,
@@ -321,6 +329,7 @@ export async function saveUserProfilePermanent(
     cover_url: clamp(updates.cover_url, 450000),
     date_of_birth: updates.date_of_birth || '',
     created_at: fbUser.metadata?.creationTime || new Date().toISOString(),
+    last_name_change_at: syncResult.lastNameChangeAtIso,
   };
 }
 
@@ -1597,26 +1606,37 @@ export async function sendMessagePermanent(
   const msgId = makeDocId('msg');
   const pair = [senderUid, receiverUid].sort();
   try {
-    await setDoc(doc(db, 'messages', msgId), {
-      id: msgId,
-      senderUid,
-      receiverUid,
-      participantUids: pair,
-      content: clean,
-      messageType: msgType,
-      mediaUrl,
-      mediaName,
-      mediaSize,
-      voiceDurationSec,
-      locationLat,
-      locationLng,
-      locationLabel,
-      callType: callMeta ? callMeta.callType : '',
-      callStatus: callMeta ? callMeta.callStatus : '',
-      callDurationSec: callMeta ? Math.max(0, Math.round(callMeta.callDurationSec)) : 0,
-      read: false,
-      createdAt: serverTimestamp(),
-    });
+    await Promise.race([
+      setDoc(doc(db, 'messages', msgId), {
+        id: msgId,
+        senderUid,
+        receiverUid,
+        participantUids: pair,
+        content: clean,
+        messageType: msgType,
+        mediaUrl,
+        mediaName,
+        mediaSize,
+        voiceDurationSec,
+        locationLat,
+        locationLng,
+        locationLabel,
+        callType: callMeta ? callMeta.callType : '',
+        callStatus: callMeta ? callMeta.callStatus : '',
+        callDurationSec: callMeta ? Math.max(0, Math.round(callMeta.callDurationSec)) : 0,
+        read: false,
+        createdAt: serverTimestamp(),
+      }),
+      new Promise<never>((_, reject) => {
+        window.setTimeout(() => {
+          reject(
+            new Error(
+              'Message timed out (Firestore write limit or slow network). Tap Retry to send.',
+            ),
+          );
+        }, 12000);
+      }),
+    ]);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `messages/${msgId}`);
   }
@@ -1660,31 +1680,55 @@ export async function deleteMessagePermanent(
   }
 }
 
+let quotaExhaustedUntilMs = 0;
+
+function isQuotaError(err: unknown): boolean {
+  const code = (err as {code?: string} | null)?.code || '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return (
+    code === 'resource-exhausted' ||
+    msg.toLowerCase().includes('quota limit exceeded') ||
+    msg.toLowerCase().includes('resource-exhausted')
+  );
+}
+
+function recordQuotaBackoff(err: unknown): void {
+  if (isQuotaError(err)) {
+    // Pause non-essential background writes for 5 minutes to avoid overloading Firestore backoff queue
+    quotaExhaustedUntilMs = Date.now() + 5 * 60 * 1000;
+  }
+}
+
 /**
  * Real-time Online Presence (`presence/{uid}`)
+ * Uses updateDoc first (0 extra getDoc reads) and backs off automatically on quota exhaustion.
  */
 export async function updatePresencePermanent(uid: string, online: boolean): Promise<void> {
-  if (!uid) return;
+  if (!uid || Date.now() < quotaExhaustedUntilMs) return;
   const ref = doc(db, 'presence', uid);
   try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      await updateDoc(ref, {
-        online,
-        lastSeen: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(ref, {
-        uid,
-        online,
-        visibility: 'public',
-        lastSeen: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+    await updateDoc(ref, {
+      online,
+      lastSeen: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    const code = (err as {code?: string} | null)?.code || '';
+    if (code === 'not-found') {
+      try {
+        await setDoc(ref, {
+          uid,
+          online,
+          visibility: 'public',
+          lastSeen: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (createErr) {
+        recordQuotaBackoff(createErr);
+      }
+      return;
     }
-  } catch {
-    // Presence heartbeat is best-effort
+    recordQuotaBackoff(err);
   }
 }
 
@@ -1712,8 +1756,11 @@ export function subscribePresencePermanent(
   );
 }
 
+const lastTypingWriteByPair = new Map<string, {isTyping: boolean; atMs: number}>();
+
 /**
  * Real-time 1-on-1 Typing Indicators (`typingStates/{pairId}_{userUid}`)
+ * Throttled so typing a sentence sends at most 1 write every 6 seconds instead of 1 write per keystroke.
  */
 export async function setTypingStatePermanent(
   myUid: string,
@@ -1721,30 +1768,44 @@ export async function setTypingStatePermanent(
   isTyping: boolean,
 ): Promise<void> {
   if (!myUid || !targetUid || myUid === targetUid) return;
+  if (Date.now() < quotaExhaustedUntilMs) return;
+
   const pairId = canonicalPairId(myUid, targetUid);
   const stateId = `${pairId}_${myUid}`.slice(0, 128);
+  const now = Date.now();
+  const prev = lastTypingWriteByPair.get(stateId);
+
+  // Skip redundant writes: if already typing within 6s, or already not-typing, do not write again
+  if (isTyping && prev?.isTyping && now - prev.atMs < 6000) return;
+  if (!isTyping && (!prev || !prev.isTyping)) return;
+
+  lastTypingWriteByPair.set(stateId, {isTyping, atMs: now});
   const ref = doc(db, 'typingStates', stateId);
   try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      await updateDoc(ref, {
-        isTyping,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      const pair = [myUid, targetUid].sort();
-      await setDoc(ref, {
-        id: stateId,
-        pairId,
-        userUid: myUid,
-        targetUid,
-        participantUids: pair,
-        isTyping,
-        updatedAt: serverTimestamp(),
-      });
+    await updateDoc(ref, {
+      isTyping,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    const code = (err as {code?: string} | null)?.code || '';
+    if (code === 'not-found') {
+      try {
+        const pair = [myUid, targetUid].sort();
+        await setDoc(ref, {
+          id: stateId,
+          pairId,
+          userUid: myUid,
+          targetUid,
+          participantUids: pair,
+          isTyping,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (createErr) {
+        recordQuotaBackoff(createErr);
+      }
+      return;
     }
-  } catch {
-    // Non-fatal
+    recordQuotaBackoff(err);
   }
 }
 
@@ -1775,16 +1836,26 @@ export function subscribeTypingStatesPermanent(
   );
 }
 
+const inflightReadMessageIds = new Set<string>();
+
 export async function markMessagesReadPermanent(messageDocIds: string[]): Promise<void> {
-  if (messageDocIds.length === 0) return;
+  if (messageDocIds.length === 0 || Date.now() < quotaExhaustedUntilMs) return;
+  const freshIds = messageDocIds.filter((id) => !inflightReadMessageIds.has(id));
+  if (freshIds.length === 0) return;
+  freshIds.forEach((id) => inflightReadMessageIds.add(id));
   try {
     const batch = writeBatch(db);
-    messageDocIds.forEach((docId) => {
+    freshIds.forEach((docId) => {
       batch.update(doc(db, 'messages', docId), {read: true});
     });
     await batch.commit();
-  } catch {
-    // Non-fatal
+  } catch (err) {
+    recordQuotaBackoff(err);
+  } finally {
+    // Release after brief cooldown so transient errors don't spin in a tight loop
+    window.setTimeout(() => {
+      freshIds.forEach((id) => inflightReadMessageIds.delete(id));
+    }, 10000);
   }
 }
 

@@ -8,7 +8,6 @@ import Database from 'better-sqlite3';
 import dotenv from 'dotenv';
 import express from 'express';
 import type {NextFunction, Request, Response} from 'express';
-import nodemailer from 'nodemailer';
 import {WebSocket, WebSocketServer} from 'ws';
 
 dotenv.config();
@@ -303,12 +302,20 @@ db.exec(`
     id TEXT PRIMARY KEY,
     channel TEXT NOT NULL,
     destination TEXT NOT NULL,
+    purpose TEXT NOT NULL DEFAULT 'signup',
     code_hash TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
     verified INTEGER NOT NULL DEFAULT 0,
     verification_token TEXT,
     expires_at TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS otp_lockouts (
+    lock_key TEXT PRIMARY KEY,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    blocked_until TEXT,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 `);
 
@@ -321,7 +328,10 @@ function ensureColumn(table: string, column: string, definition: string) {
 }
 ensureColumn('users', 'date_of_birth', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('users', 'firebase_uid', 'TEXT');
+ensureColumn('users', 'firebase_bridge_email', 'TEXT');
+ensureColumn('users', 'firebase_bridge_secret', 'TEXT');
 ensureColumn('users', 'contact_verified', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('otp_challenges', 'purpose', "TEXT NOT NULL DEFAULT 'signup'");
 ensureColumn('sessions', 'device_name', "TEXT NOT NULL DEFAULT 'Web Browser'");
 ensureColumn('sessions', 'ip_address', "TEXT NOT NULL DEFAULT 'Local session'");
 ensureColumn('posts', 'video_url', 'TEXT');
@@ -556,65 +566,23 @@ async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseI
   }
 }
 
-async function deliverEmailOtp(toEmail: string, code: string): Promise<boolean> {
-  const smtpUser = (process.env.SMTP_USER || '').trim();
-  const smtpPass = (process.env.SMTP_PASS || '').trim();
-  if (!smtpUser || !smtpPass) return false;
+type OtpPurpose = 'signup' | 'login' | 'forgot';
 
-  const smtpHost = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
-  const smtpPort = Number(process.env.SMTP_PORT) || 465;
-  const smtpFrom = (process.env.SMTP_FROM || `Verve Verification <${smtpUser}>`).trim();
-
-  const transporter = nodemailer.createTransport({
-    host: smtpHost,
-    port: smtpPort,
-    secure: smtpPort === 465,
-    auth: {
-      user: smtpUser,
-      pass: smtpPass,
-    },
-  });
-
-  await transporter.sendMail({
-    from: smtpFrom,
-    to: toEmail,
-    subject: `${code} is your Verve verification code`,
-    text: `Your Verve signup verification code is: ${code}\n\nThis code expires in 10 minutes. If you did not request this code, you can safely ignore this email.`,
-    html: `<div style="font-family:system-ui,-apple-system,sans-serif;max-width:460px;margin:0 auto;padding:24px;border:1px solid #e5e8ee;border-radius:16px">
-      <h2 style="margin:0 0 8px;color:#1877F2;font-size:22px">Verve</h2>
-      <p style="margin:0 0 16px;color:#334155;font-size:14px">Enter this 6-digit code to verify your email address and finish creating your account:</p>
-      <div style="font-size:32px;font-weight:700;letter-spacing:8px;color:#0f172a;background:#f4f6f9;padding:16px;text-align:center;border-radius:12px">${code}</div>
-      <p style="margin:16px 0 0;color:#64748b;font-size:12px">This code expires in 10 minutes. Do not share it with anyone.</p>
-    </div>`,
-  });
-  return true;
+function parseOtpPurpose(raw: unknown): OtpPurpose {
+  if (raw === 'login' || raw === 'forgot' || raw === 'signup') return raw;
+  return 'signup';
 }
 
-async function deliverTwilioSmsOtp(toPhone: string, code: string): Promise<boolean> {
-  const sid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
-  const authToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
-  const from = (process.env.TWILIO_FROM_NUMBER || '').trim();
-  if (!sid || !authToken || !from) return false;
-
-  const body = new URLSearchParams({
-    To: toPhone,
-    From: from,
-    Body: `Your Verve verification code is ${code}. It expires in 10 minutes.`,
-  });
-  const resp = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Basic ${Buffer.from(`${sid}:${authToken}`).toString('base64')}`,
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: body.toString(),
-  });
-  if (!resp.ok) {
-    const errText = await resp.text().catch(() => '');
-    throw new Error(errText || 'Twilio SMS delivery failed.');
-  }
-  return true;
-}
+db.exec(`
+  CREATE TABLE IF NOT EXISTS contact_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    message TEXT NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+  );
+`);
 
 const VALID_REACTIONS = new Set(['like', 'love', 'care', 'haha', 'wow', 'sad', 'angry']);
 type ReactionKind = 'like' | 'love' | 'care' | 'haha' | 'wow' | 'sad' | 'angry';
@@ -645,13 +613,22 @@ function reactionVerb(reaction: ReactionKind): string {
 }
 
 function maskDestination(email: string | null, phone: string | null): string {
-  if (email) {
-    const [local, domain] = email.split('@');
-    const prefix = local.slice(0, Math.min(2, local.length));
-    return `${prefix}***@${domain}`;
+  const cleanEmail = (email || '').trim();
+  if (cleanEmail) {
+    const atIdx = cleanEmail.indexOf('@');
+    if (atIdx > 0 && atIdx < cleanEmail.length - 1) {
+      const local = cleanEmail.slice(0, atIdx);
+      const domain = cleanEmail.slice(atIdx + 1);
+      const prefix = local.slice(0, Math.min(2, local.length));
+      return `${prefix}***@${domain}`;
+    }
+    return cleanEmail;
   }
-  if (phone) {
-    return `${phone.slice(0, 3)}••••${phone.slice(-3)}`;
+  const cleanPhone = (phone || '').trim();
+  if (cleanPhone) {
+    return cleanPhone.length >= 6
+      ? `${cleanPhone.slice(0, 3)}••••${cleanPhone.slice(-3)}`
+      : cleanPhone;
   }
   return 'your account';
 }
@@ -668,6 +645,9 @@ interface UserRow {
   avatar_url: string;
   cover_url: string;
   date_of_birth?: string;
+  firebase_uid?: string | null;
+  firebase_bridge_email?: string | null;
+  firebase_bridge_secret?: string | null;
   created_at: string;
 }
 
@@ -1087,19 +1067,102 @@ function getProfileSummary(targetUser: UserRow, viewerId: number) {
 }
 
 // =======================
-// AUTH & REAL VERIFICATION ROUTES
+// AUTH & REAL FACEBOOK-STYLE 6-DIGIT OTP ROUTES
 // =======================
 
+const OTP_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_LOCKOUT_MS = 10 * 60 * 1000; // 10 minutes
+
+function buildOtpLockKey(channel: string, destination: string, purpose: string): string {
+  return `${channel}:${destination.toLowerCase()}:${purpose}`;
+}
+
+function formatRetryTime(seconds: number): string {
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}
+
+function checkOtpLockout(lockKey: string): {blocked: boolean; retryAfterSeconds: number} {
+  const row = db
+    .prepare('SELECT failed_attempts, blocked_until FROM otp_lockouts WHERE lock_key = ?')
+    .get(lockKey) as {failed_attempts: number; blocked_until: string | null} | undefined;
+  if (!row || !row.blocked_until) return {blocked: false, retryAfterSeconds: 0};
+  const untilMs = new Date(row.blocked_until).getTime();
+  const remainingMs = untilMs - Date.now();
+  if (remainingMs <= 0) {
+    db.prepare('DELETE FROM otp_lockouts WHERE lock_key = ?').run(lockKey);
+    return {blocked: false, retryAfterSeconds: 0};
+  }
+  return {blocked: true, retryAfterSeconds: Math.ceil(remainingMs / 1000)};
+}
+
+function recordOtpFailure(lockKey: string): {
+  locked: boolean;
+  remainingAttempts: number;
+  retryAfterSeconds: number;
+} {
+  const nowIso = new Date().toISOString();
+  const existing = db
+    .prepare('SELECT failed_attempts, blocked_until FROM otp_lockouts WHERE lock_key = ?')
+    .get(lockKey) as {failed_attempts: number; blocked_until: string | null} | undefined;
+
+  if (existing?.blocked_until) {
+    const remMs = new Date(existing.blocked_until).getTime() - Date.now();
+    if (remMs > 0) {
+      return {locked: true, remainingAttempts: 0, retryAfterSeconds: Math.ceil(remMs / 1000)};
+    }
+  }
+
+  const prev = existing?.blocked_until ? 0 : existing?.failed_attempts || 0;
+  const next = prev + 1;
+  if (next >= OTP_MAX_ATTEMPTS) {
+    const blockedUntil = new Date(Date.now() + OTP_LOCKOUT_MS).toISOString();
+    db.prepare(
+      `INSERT INTO otp_lockouts (lock_key, failed_attempts, blocked_until, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(lock_key) DO UPDATE SET
+         failed_attempts = excluded.failed_attempts,
+         blocked_until = excluded.blocked_until,
+         updated_at = excluded.updated_at`,
+    ).run(lockKey, next, blockedUntil, nowIso);
+    return {locked: true, remainingAttempts: 0, retryAfterSeconds: Math.ceil(OTP_LOCKOUT_MS / 1000)};
+  }
+
+  db.prepare(
+    `INSERT INTO otp_lockouts (lock_key, failed_attempts, blocked_until, updated_at)
+     VALUES (?, ?, NULL, ?)
+     ON CONFLICT(lock_key) DO UPDATE SET
+       failed_attempts = excluded.failed_attempts,
+       blocked_until = NULL,
+       updated_at = excluded.updated_at`,
+  ).run(lockKey, next, nowIso);
+  return {locked: false, remainingAttempts: Math.max(0, OTP_MAX_ATTEMPTS - next), retryAfterSeconds: 0};
+}
+
+function clearOtpLockout(lockKey: string) {
+  db.prepare('DELETE FROM otp_lockouts WHERE lock_key = ?').run(lockKey);
+}
+
+function computeOtpAuditHash(challengeId: string, destination: string, code: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(`${challengeId}:${destination}:${code}`)
+    .digest('hex')
+    .slice(0, 64);
+}
+
+function phoneBridgeEmail(e164Phone: string): string {
+  const digits = e164Phone.replace(/\D/g, '');
+  return `phone.${digits}@verve-auth.app`;
+}
+
 app.get('/api/auth/capabilities', (_req: Request, res: Response) => {
-  const emailOtpReady = Boolean((process.env.SMTP_USER || '').trim() && (process.env.SMTP_PASS || '').trim());
-  const smsTwilioReady = Boolean(
-    (process.env.TWILIO_ACCOUNT_SID || '').trim() &&
-      (process.env.TWILIO_AUTH_TOKEN || '').trim() &&
-      (process.env.TWILIO_FROM_NUMBER || '').trim(),
-  );
   res.json({
-    emailOtpReady,
-    smsTwilioReady,
+    emailOtpReady: true,
     googleReady: Boolean(FIREBASE_WEB_API_KEY),
   });
 });
@@ -1136,12 +1199,87 @@ app.post('/api/auth/check-contact', async (req: Request, res: Response) => {
   res.json({valid: true, normalized: phoneCheck.phone});
 });
 
+app.post('/api/auth/otp/check-phone-account', (req: Request, res: Response) => {
+  const {phone, purpose: rawPurpose} = req.body as {phone?: string; purpose?: OtpPurpose};
+  const purpose = parseOtpPurpose(rawPurpose);
+  const phoneCheck = validateRealPhoneServer(phone || '');
+  if (!phoneCheck.valid) {
+    res.status(400).json({error: phoneCheck.error});
+    return;
+  }
+
+  const lockKey = buildOtpLockKey('phone', phoneCheck.phone, purpose);
+  const lockout = checkOtpLockout(lockKey);
+  if (lockout.blocked) {
+    res.status(429).json({
+      code: 'OTP_LOCKED',
+      retryAfterSeconds: lockout.retryAfterSeconds,
+      error: `Too many wrong attempts. Blocked for 10 minutes (${formatRetryTime(lockout.retryAfterSeconds)} left).`,
+    });
+    return;
+  }
+
+  const existing = findUserByPhone(phoneCheck.phone);
+  if (purpose === 'signup' && existing) {
+    res.status(409).json({error: 'An account with this phone number already exists. Please sign in.'});
+    return;
+  }
+  if (purpose === 'forgot' && !existing) {
+    res.status(404).json({error: 'No account found with this phone number.'});
+    return;
+  }
+
+  res.json({ok: true, phone: phoneCheck.phone});
+});
+
+app.post('/api/auth/otp/phone-attempt', (req: Request, res: Response) => {
+  const {phone, purpose: rawPurpose, success} = req.body as {
+    phone?: string;
+    purpose?: OtpPurpose;
+    success?: boolean;
+  };
+  const purpose = parseOtpPurpose(rawPurpose);
+  const phoneCheck = validateRealPhoneServer(phone || '');
+  if (!phoneCheck.valid) {
+    res.status(400).json({error: phoneCheck.error});
+    return;
+  }
+
+  const lockKey = buildOtpLockKey('phone', phoneCheck.phone, purpose);
+  if (success) {
+    clearOtpLockout(lockKey);
+    res.json({locked: false, remainingAttempts: OTP_MAX_ATTEMPTS});
+    return;
+  }
+
+  const result = recordOtpFailure(lockKey);
+  if (result.locked) {
+    res.status(429).json({
+      code: 'OTP_LOCKED',
+      locked: true,
+      retryAfterSeconds: result.retryAfterSeconds,
+      error: 'Wrong Code. Too many wrong attempts — blocked for 10 minutes.',
+    });
+    return;
+  }
+  res.json({
+    locked: false,
+    remainingAttempts: result.remainingAttempts,
+    error: `Wrong Code (${result.remainingAttempts} ${result.remainingAttempts === 1 ? 'try' : 'tries'} left)`,
+  });
+});
+
 app.post('/api/auth/otp/send', async (req: Request, res: Response) => {
-  const {channel, contact} = req.body as {channel?: 'email' | 'phone'; contact?: string};
+  const {channel, contact, purpose: rawPurpose} = req.body as {
+    channel?: 'email' | 'phone';
+    contact?: string;
+    purpose?: OtpPurpose;
+  };
   if (channel !== 'email' && channel !== 'phone') {
     res.status(400).json({error: 'Choose email or phone verification.'});
     return;
   }
+  const purpose = parseOtpPurpose(rawPurpose);
 
   let destination = '';
   if (channel === 'email') {
@@ -1150,9 +1288,15 @@ app.post('/api/auth/otp/send', async (req: Request, res: Response) => {
       res.status(400).json({error: check.error});
       return;
     }
-    const existing = db.prepare('SELECT id FROM users WHERE lower(email) = ?').get(check.email);
-    if (existing) {
+    const existing = db.prepare('SELECT id, firebase_bridge_secret FROM users WHERE lower(email) = ?').get(check.email) as
+      | {id: number; firebase_bridge_secret?: string | null}
+      | undefined;
+    if (purpose === 'signup' && existing) {
       res.status(409).json({error: 'An account with this email already exists. Please sign in.'});
+      return;
+    }
+    if ((purpose === 'login' || purpose === 'forgot') && !existing) {
+      res.status(404).json({error: 'No account found with this email address. Please sign up first.'});
       return;
     }
     destination = check.email;
@@ -1163,97 +1307,161 @@ app.post('/api/auth/otp/send', async (req: Request, res: Response) => {
       return;
     }
     const existing = findUserByPhone(check.phone);
-    if (existing) {
+    if (purpose === 'signup' && existing) {
       res.status(409).json({error: 'An account with this phone number already exists. Please sign in.'});
+      return;
+    }
+    if ((purpose === 'login' || purpose === 'forgot') && !existing) {
+      res.status(404).json({error: 'No account found with this phone number.'});
       return;
     }
     destination = check.phone;
   }
 
-  // Cooldown: 25 seconds per destination
-  const recent = db
-    .prepare(
-      `SELECT created_at FROM otp_challenges
-       WHERE destination = ? AND datetime(created_at, '+25 seconds') > datetime('now')
-       ORDER BY created_at DESC LIMIT 1`,
-    )
-    .get(destination) as {created_at: string} | undefined;
-  if (recent) {
-    res.status(429).json({error: 'Please wait a few seconds before requesting another code.'});
+  // Enforce 10-minute brute-force lockout (5 wrong attempts)
+  const lockKey = buildOtpLockKey(channel, destination, purpose);
+  const lockout = checkOtpLockout(lockKey);
+  if (lockout.blocked) {
+    res.status(429).json({
+      code: 'OTP_LOCKED',
+      retryAfterSeconds: lockout.retryAfterSeconds,
+      error: `Too many wrong attempts. Blocked for 10 minutes (${formatRetryTime(lockout.retryAfterSeconds)} left).`,
+    });
     return;
   }
 
+  // Enforce 60-second resend cooldown per destination + purpose
+  const recent = db
+    .prepare(
+      `SELECT created_at FROM otp_challenges
+       WHERE destination = ? AND purpose = ?
+       ORDER BY created_at DESC LIMIT 1`,
+    )
+    .get(destination, purpose) as {created_at: string} | undefined;
+  if (recent) {
+    const createdMs = new Date(recent.created_at.includes('T') ? recent.created_at : `${recent.created_at}Z`).getTime();
+    const elapsedMs = Date.now() - createdMs;
+    if (Number.isFinite(elapsedMs) && elapsedMs < OTP_RESEND_COOLDOWN_MS) {
+      const waitSec = Math.max(1, Math.ceil((OTP_RESEND_COOLDOWN_MS - elapsedMs) / 1000));
+      res.status(429).json({
+        code: 'OTP_COOLDOWN',
+        retryAfterSeconds: waitSec,
+        error: `Please wait ${waitSec}s before requesting another code.`,
+      });
+      return;
+    }
+  }
+
+  // Clean up any older unverified challenges for the same destination + purpose
+  db.prepare('DELETE FROM otp_challenges WHERE destination = ? AND purpose = ? AND verified = 0').run(
+    destination,
+    purpose,
+  );
+
+  // Cryptographically random 6-digit OTP code (NEVER hardcoded!)
   const code = String(crypto.randomInt(100000, 1000000));
   const challengeId = crypto.randomBytes(16).toString('hex');
   const codeHash = hashPassword(code);
-  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  const nowIso = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + OTP_TTL_MS).toISOString();
 
   db.prepare(
-    `INSERT INTO otp_challenges (id, channel, destination, code_hash, expires_at)
-     VALUES (?, ?, ?, ?, ?)`,
-  ).run(challengeId, channel, destination, codeHash, expiresAt);
+    `INSERT INTO otp_challenges (id, channel, destination, purpose, code_hash, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(challengeId, channel, destination, purpose, codeHash, expiresAt, nowIso);
 
   try {
     if (channel === 'email') {
-      const delivered = await deliverEmailOtp(destination, code);
-      if (!delivered) {
-        db.prepare('DELETE FROM otp_challenges WHERE id = ?').run(challengeId);
-        res.status(503).json({
-          code: 'SMTP_NOT_CONFIGURED',
-          error:
-            'Real email OTP delivery needs SMTP_USER and SMTP_PASS (Gmail App Password) configured in Secrets. Or click "Verify Real Gmail with Google" below to verify instantly.',
-        });
-        return;
-      }
+      const masked = maskDestination(destination, null);
       res.json({
         sent: true,
+        deliveryMode: 'emailjs',
+        otpCode: code,
         challengeId,
         channel: 'email',
         destination,
-        maskedDestination: maskDestination(destination, null),
-        expiresInSeconds: 600,
-        message: `A 6-digit verification code was sent to ${maskDestination(destination, null)}.`,
+        purpose,
+        maskedDestination: masked,
+        expiresInSeconds: Math.floor(OTP_TTL_MS / 1000),
+        resendCooldownSeconds: Math.floor(OTP_RESEND_COOLDOWN_MS / 1000),
+        expireAt: expiresAt,
+        message: `6-digit code sent to ${masked}. Valid for 5 minutes.`,
       });
       return;
     }
 
-    const smsSent = await deliverTwilioSmsOtp(destination, code);
-    if (!smsSent) {
-      db.prepare('DELETE FROM otp_challenges WHERE id = ?').run(challengeId);
-      res.status(503).json({
-        code: 'SMS_NOT_CONFIGURED',
-        error:
-          'Real SMS OTP requires enabling Phone Sign-In in Firebase Console or configuring Twilio Secrets.',
-      });
-      return;
-    }
-
-    res.json({
-      sent: true,
-      challengeId,
-      channel: 'phone',
-      destination,
-      maskedDestination: maskDestination(null, destination),
-      expiresInSeconds: 600,
-      message: `A 6-digit SMS verification code was sent to ${maskDestination(null, destination)}.`,
+    db.prepare('DELETE FROM otp_challenges WHERE id = ?').run(challengeId);
+    res.status(400).json({
+      code: 'USE_FIREBASE_PHONE_AUTH',
+      error: 'Phone verification uses Firebase Phone Auth directly.',
     });
   } catch (err) {
     db.prepare('DELETE FROM otp_challenges WHERE id = ?').run(challengeId);
-    console.error('OTP delivery failed:', err);
+    console.warn('[OTP Delivery Failed]', {
+      channel,
+      detail: err instanceof Error ? err.message : 'Unknown delivery error',
+    });
     res.status(502).json({
-      error:
-        channel === 'email'
-          ? 'Could not send email verification code. Check your SMTP credentials or use Google verification.'
-          : 'Could not send SMS verification code. Check your phone number and SMS provider settings.',
+      code: 'OTP_DELIVERY_FAILED',
+      error: 'Could not generate verification code. Please try again.',
     });
   }
 });
 
+app.post('/api/auth/otp/cancel', (req: Request, res: Response) => {
+  const {challengeId} = req.body as {challengeId?: string};
+  const cleanId = String(challengeId || '').trim();
+  if (/^[a-f0-9]{16,64}$/i.test(cleanId)) {
+    db.prepare('DELETE FROM otp_challenges WHERE id = ? AND verified = 0').run(cleanId);
+  }
+  res.json({ok: true});
+});
+
+app.post('/api/contact', (req: Request, res: Response) => {
+  const {name, email, subject, message} = req.body as {
+    name?: string;
+    email?: string;
+    subject?: string;
+    message?: string;
+  };
+  const cleanName = String(name || '').trim();
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanSubject = String(subject || '').trim() || 'Contact Form Message';
+  const cleanMessage = String(message || '').trim();
+
+  if (cleanName.length < 2 || cleanName.length > 80) {
+    res.status(400).json({error: 'Please enter your name (2–80 characters).'});
+    return;
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail) || cleanEmail.length > 120) {
+    res.status(400).json({error: 'Please enter a valid email address.'});
+    return;
+  }
+  if (cleanSubject.length > 120) {
+    res.status(400).json({error: 'Subject must be 120 characters or fewer.'});
+    return;
+  }
+  if (cleanMessage.length < 5 || cleanMessage.length > 2000) {
+    res.status(400).json({error: 'Please write a message (5–2000 characters).'});
+    return;
+  }
+
+  db.prepare(
+    `INSERT INTO contact_messages (name, email, subject, message) VALUES (?, ?, ?, ?)`,
+  ).run(cleanName, cleanEmail, cleanSubject, cleanMessage);
+
+  res.status(201).json({ok: true, message: 'Message received.'});
+});
+
 app.post('/api/auth/otp/verify', (req: Request, res: Response) => {
-  const {challengeId, code} = req.body as {challengeId?: string; code?: string};
+  const {challengeId, code, purpose: rawPurpose} = req.body as {
+    challengeId?: string;
+    code?: string;
+    purpose?: OtpPurpose;
+  };
   const cleanCode = String(code || '').replace(/\s+/g, '');
   if (!challengeId || !/^\d{6}$/.test(cleanCode)) {
-    res.status(400).json({error: 'Enter the 6-digit verification code.'});
+    res.status(400).json({error: 'Enter the 6-digit code.'});
     return;
   }
 
@@ -1264,45 +1472,78 @@ app.post('/api/auth/otp/verify', (req: Request, res: Response) => {
         id: string;
         channel: string;
         destination: string;
+        purpose: string;
         code_hash: string;
         attempts: number;
         verified: number;
         verification_token: string | null;
         expires_at: string;
+        created_at: string;
       }
     | undefined;
 
-  if (!challenge) {
-    res.status(400).json({error: 'Verification session not found. Please tap Send Code again.'});
+  if (!challenge || challenge.verified === 1 || challenge.code_hash === 'USED') {
+    res.status(400).json({error: 'Code already used or not found. Please tap Resend Code.'});
+    return;
+  }
+
+  const expectedPurpose = rawPurpose ? parseOtpPurpose(rawPurpose) : challenge.purpose;
+  if (challenge.purpose !== expectedPurpose) {
+    res.status(400).json({error: 'Invalid verification session. Please request a new code.'});
+    return;
+  }
+
+  const lockKey = buildOtpLockKey(challenge.channel, challenge.destination, challenge.purpose);
+  const lockout = checkOtpLockout(lockKey);
+  if (lockout.blocked) {
+    db.prepare('DELETE FROM otp_challenges WHERE id = ?').run(challenge.id);
+    res.status(429).json({
+      code: 'OTP_LOCKED',
+      retryAfterSeconds: lockout.retryAfterSeconds,
+      error: `Too many wrong attempts. Blocked for 10 minutes (${formatRetryTime(lockout.retryAfterSeconds)} left).`,
+    });
     return;
   }
 
   if (new Date(challenge.expires_at).getTime() < Date.now()) {
-    res.status(400).json({error: 'Verification code has expired. Please request a new code.'});
-    return;
-  }
-
-  if (challenge.attempts >= 5) {
-    res.status(429).json({error: 'Too many wrong attempts. Please tap Send Code to get a new code.'});
+    db.prepare('DELETE FROM otp_challenges WHERE id = ?').run(challenge.id);
+    res.status(400).json({
+      code: 'OTP_EXPIRED',
+      error: 'Code expired (5 minutes limit). Please tap Resend Code.',
+    });
     return;
   }
 
   if (!verifyPassword(cleanCode, challenge.code_hash)) {
     db.prepare('UPDATE otp_challenges SET attempts = attempts + 1 WHERE id = ?').run(challenge.id);
-    const left = Math.max(0, 4 - challenge.attempts);
+    const fail = recordOtpFailure(lockKey);
+    if (fail.locked) {
+      db.prepare('DELETE FROM otp_challenges WHERE id = ?').run(challenge.id);
+      res.status(429).json({
+        code: 'OTP_LOCKED',
+        retryAfterSeconds: fail.retryAfterSeconds,
+        error: 'Wrong Code. Too many wrong attempts — blocked for 10 minutes.',
+      });
+      return;
+    }
     res.status(400).json({
-      error:
-        left > 0
-          ? `Incorrect verification code. ${left} ${left === 1 ? 'attempt' : 'attempts'} remaining.`
-          : 'Too many incorrect attempts. Please request a new code.',
+      code: 'WRONG_CODE',
+      remainingAttempts: fail.remainingAttempts,
+      error: `Wrong Code (${fail.remainingAttempts} ${fail.remainingAttempts === 1 ? 'try' : 'tries'} left)`,
     });
     return;
   }
 
+  // Valid! Clear lockout and immediately invalidate the OTP code (one-time use)
+  clearOtpLockout(lockKey);
   const verificationToken = crypto.randomBytes(24).toString('hex');
-  const tokenExpiry = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+  const tokenExpiry = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  const auditHash = computeOtpAuditHash(challenge.id, challenge.destination, cleanCode);
+
   db.prepare(
-    'UPDATE otp_challenges SET verified = 1, verification_token = ?, expires_at = ? WHERE id = ?',
+    `UPDATE otp_challenges
+     SET verified = 1, code_hash = 'USED', verification_token = ?, expires_at = ?
+     WHERE id = ?`,
   ).run(verificationToken, tokenExpiry, challenge.id);
 
   res.json({
@@ -1310,6 +1551,510 @@ app.post('/api/auth/otp/verify', (req: Request, res: Response) => {
     verificationToken,
     destination: challenge.destination,
     channel: challenge.channel,
+    purpose: challenge.purpose,
+    otpAudit: {
+      id: challenge.id,
+      email: challenge.destination,
+      codeHash: auditHash,
+      purpose: challenge.purpose,
+      createdAt: challenge.created_at,
+      expireAt: challenge.expires_at,
+    },
+  });
+});
+
+app.post('/api/auth/otp/complete-signup', async (req: Request, res: Response) => {
+  const {name, email: rawEmail, password, verificationToken} = req.body as {
+    name?: string;
+    email?: string;
+    password?: string;
+    verificationToken?: string;
+  };
+
+  const trimmedName = (name || '').trim();
+  if (trimmedName.length < 2 || trimmedName.length > 60) {
+    res.status(400).json({error: 'Please enter your full name (2–60 characters).'});
+    return;
+  }
+  if (!password || password.length < 6) {
+    res.status(400).json({error: 'Password must be at least 6 characters long.'});
+    return;
+  }
+  if (!verificationToken || !verificationToken.trim()) {
+    res.status(401).json({error: 'OTP verification is required before creating an account.'});
+    return;
+  }
+
+  const emailCheck = await validateRealEmailServer(rawEmail || '');
+  if (!emailCheck.valid) {
+    res.status(400).json({error: emailCheck.error});
+    return;
+  }
+
+  const challenge = db
+    .prepare(
+      `SELECT * FROM otp_challenges
+       WHERE verification_token = ? AND verified = 1 AND purpose = 'signup' AND destination = ?`,
+    )
+    .get(verificationToken.trim(), emailCheck.email) as
+    | {id: string; expires_at: string; destination: string}
+    | undefined;
+
+  if (!challenge || new Date(challenge.expires_at).getTime() < Date.now()) {
+    if (challenge) {
+      db.prepare('DELETE FROM otp_challenges WHERE id = ?').run(challenge.id);
+    }
+    res.status(401).json({error: 'Verification expired. Please request a new 6-digit code.'});
+    return;
+  }
+
+  const existing = db.prepare('SELECT id FROM users WHERE lower(email) = ?').get(emailCheck.email);
+  if (existing) {
+    db.prepare('DELETE FROM otp_challenges WHERE id = ?').run(challenge.id);
+    res.status(409).json({error: 'An account with this email already exists. Please sign in.'});
+    return;
+  }
+
+  // Consume OTP record immediately (strict one-time use)
+  db.prepare('DELETE FROM otp_challenges WHERE id = ?').run(challenge.id);
+
+  const firebaseSecret = crypto.randomBytes(24).toString('hex');
+  const passwordHash = hashPassword(password);
+  const result = db
+    .prepare(
+      `INSERT INTO users (
+        name, email, phone, password_hash, bio, location, work, avatar_url, cover_url,
+        firebase_bridge_email, firebase_bridge_secret, contact_verified
+      ) VALUES (?, ?, NULL, ?, '', '', '', ?, ?, ?, ?, 1)`,
+    )
+    .run(
+      trimmedName,
+      emailCheck.email,
+      passwordHash,
+      ASSETS.avatarMaya,
+      ASSETS.coverCoast,
+      emailCheck.email,
+      firebaseSecret,
+    );
+
+  const userId = Number(result.lastInsertRowid);
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as UserRow;
+  const sessionToken = createSession(userId, req);
+
+  res.status(201).json({
+    firebaseEmail: emailCheck.email,
+    firebaseSecret,
+    token: sessionToken,
+    user: getProfileSummary(user, userId),
+  });
+});
+
+app.post('/api/auth/otp/complete-phone-signup', async (req: Request, res: Response) => {
+  const {name, phone: rawPhone, password, firebaseIdToken} = req.body as {
+    name?: string;
+    phone?: string;
+    password?: string;
+    firebaseIdToken?: string;
+  };
+
+  const trimmedName = (name || '').trim();
+  if (trimmedName.length < 2 || trimmedName.length > 60) {
+    res.status(400).json({error: 'Please enter your full name (2–60 characters).'});
+    return;
+  }
+  if (!password || password.length < 6) {
+    res.status(400).json({error: 'Password must be at least 6 characters long.'});
+    return;
+  }
+  if (!firebaseIdToken || !firebaseIdToken.trim()) {
+    res.status(401).json({error: 'Phone OTP verification is required.'});
+    return;
+  }
+
+  const fb = await verifyFirebaseIdToken(firebaseIdToken.trim());
+  if (!fb || !fb.phoneNumber) {
+    res.status(401).json({error: 'Phone verification expired or invalid. Please verify again.'});
+    return;
+  }
+
+  const phoneCheck = validateRealPhoneServer(rawPhone || fb.phoneNumber);
+  if (!phoneCheck.valid || phoneCheck.phone !== fb.phoneNumber) {
+    res.status(400).json({error: 'Verified phone number does not match.'});
+    return;
+  }
+
+  const bridgeEmail = phoneBridgeEmail(fb.phoneNumber);
+  const firebaseSecret = crypto.randomBytes(24).toString('hex');
+  const passwordHash = hashPassword(password);
+
+  const existing = findUserByPhone(fb.phoneNumber);
+  let userId: number;
+  if (existing) {
+    userId = existing.id;
+    db.prepare(
+      `UPDATE users
+       SET name = ?, password_hash = ?, firebase_uid = ?, firebase_bridge_email = ?,
+           firebase_bridge_secret = ?, contact_verified = 1
+       WHERE id = ?`,
+    ).run(trimmedName, passwordHash, fb.uid, bridgeEmail, firebaseSecret, userId);
+  } else {
+    const result = db
+      .prepare(
+        `INSERT INTO users (
+          name, email, phone, password_hash, bio, location, work, avatar_url, cover_url,
+          firebase_uid, firebase_bridge_email, firebase_bridge_secret, contact_verified
+        ) VALUES (?, NULL, ?, ?, '', '', '', ?, ?, ?, ?, ?, 1)`,
+      )
+      .run(
+        trimmedName,
+        fb.phoneNumber,
+        passwordHash,
+        ASSETS.avatarMaya,
+        ASSETS.coverCoast,
+        fb.uid,
+        bridgeEmail,
+        firebaseSecret,
+      );
+    userId = Number(result.lastInsertRowid);
+  }
+
+  clearOtpLockout(buildOtpLockKey('phone', fb.phoneNumber, 'signup'));
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as UserRow;
+  const sessionToken = createSession(userId, req);
+
+  res.status(201).json({
+    firebaseEmail: bridgeEmail,
+    firebaseSecret,
+    token: sessionToken,
+    user: getProfileSummary(user, userId),
+  });
+});
+
+app.post('/api/auth/otp/link-uid', async (req: Request, res: Response) => {
+  const {firebaseIdToken} = req.body as {firebaseIdToken?: string};
+  if (!firebaseIdToken || !firebaseIdToken.trim()) {
+    res.status(400).json({error: 'Missing Firebase token.'});
+    return;
+  }
+  const fb = await verifyFirebaseIdToken(firebaseIdToken.trim());
+  if (!fb) {
+    res.status(401).json({error: 'Invalid Firebase token.'});
+    return;
+  }
+
+  if (fb.email) {
+    db.prepare('UPDATE users SET firebase_uid = ? WHERE lower(email) = ?').run(fb.uid, fb.email);
+  }
+  if (fb.phoneNumber) {
+    const u = findUserByPhone(fb.phoneNumber);
+    if (u) {
+      db.prepare('UPDATE users SET firebase_uid = ? WHERE id = ?').run(fb.uid, u.id);
+    }
+  }
+  res.json({ok: true});
+});
+
+app.post('/api/auth/otp/sync-account', async (req: Request, res: Response) => {
+  const {firebaseIdToken, name} = req.body as {firebaseIdToken?: string; name?: string};
+  if (!firebaseIdToken || !firebaseIdToken.trim()) {
+    res.status(400).json({error: 'Missing Firebase token.'});
+    return;
+  }
+  const fb = await verifyFirebaseIdToken(firebaseIdToken.trim());
+  if (!fb) {
+    res.status(401).json({error: 'Invalid Firebase token.'});
+    return;
+  }
+
+  const realEmail = fb.email && !fb.email.endsWith('@verve-auth.app') ? fb.email : null;
+  let existing: UserRow | undefined;
+  if (fb.uid) {
+    existing = db.prepare('SELECT * FROM users WHERE firebase_uid = ?').get(fb.uid) as UserRow | undefined;
+  }
+  if (!existing && realEmail) {
+    existing = db.prepare('SELECT * FROM users WHERE lower(email) = ?').get(realEmail) as UserRow | undefined;
+  }
+  if (!existing && fb.phoneNumber) {
+    existing = findUserByPhone(fb.phoneNumber);
+  }
+
+  if (existing) {
+    if (!existing.firebase_uid) {
+      db.prepare('UPDATE users SET firebase_uid = ? WHERE id = ?').run(fb.uid, existing.id);
+    }
+    res.json({ok: true, synced: true});
+    return;
+  }
+
+  const displayName = (name || fb.displayName || realEmail?.split('@')[0] || 'Verve Member').trim().slice(0, 60);
+  db.prepare(
+    `INSERT INTO users (
+      name, email, phone, password_hash, bio, location, work, avatar_url, cover_url,
+      firebase_uid, contact_verified
+    ) VALUES (?, ?, ?, ?, '', '', '', ?, ?, ?, 1)`,
+  ).run(
+    displayName.length >= 2 ? displayName : 'Verve Member',
+    realEmail,
+    fb.phoneNumber,
+    hashPassword(crypto.randomBytes(24).toString('hex')),
+    fb.photoUrl || ASSETS.avatarMaya,
+    ASSETS.coverCoast,
+    fb.uid,
+  );
+  res.json({ok: true, synced: true});
+});
+
+app.post('/api/auth/otp/password-login', (req: Request, res: Response) => {
+  const {identifier, password} = req.body as {identifier?: string; password?: string};
+  const trimmedId = (identifier || '').trim();
+  if (!trimmedId || !password) {
+    res.status(400).json({error: 'Enter your Gmail/phone number and password.'});
+    return;
+  }
+
+  const lockKey = buildOtpLockKey('password', trimmedId.toLowerCase(), 'login');
+  const lockout = checkOtpLockout(lockKey);
+  if (lockout.blocked) {
+    res.status(429).json({
+      code: 'OTP_LOCKED',
+      retryAfterSeconds: lockout.retryAfterSeconds,
+      error: `Too many wrong attempts. Blocked for 10 minutes (${formatRetryTime(lockout.retryAfterSeconds)} left).`,
+    });
+    return;
+  }
+
+  const user = findUserByIdentifier(trimmedId);
+  if (!user || !user.firebase_bridge_secret) {
+    // Allow legacy Firebase email/password accounts to sign in directly via Firebase Auth
+    res.json({legacyFallback: true});
+    return;
+  }
+
+  if (!verifyPassword(password, user.password_hash)) {
+    const fail = recordOtpFailure(lockKey);
+    if (fail.locked) {
+      res.status(429).json({
+        code: 'OTP_LOCKED',
+        retryAfterSeconds: fail.retryAfterSeconds,
+        error: 'Wrong password. Too many wrong attempts — blocked for 10 minutes.',
+      });
+      return;
+    }
+    res.status(401).json({
+      error: `Invalid email/phone or password. (${fail.remainingAttempts} ${fail.remainingAttempts === 1 ? 'try' : 'tries'} left)`,
+    });
+    return;
+  }
+
+  clearOtpLockout(lockKey);
+  const firebaseEmail = user.firebase_bridge_email || user.email;
+  if (!firebaseEmail) {
+    res.status(400).json({error: 'Please sign in with Code for this phone account.'});
+    return;
+  }
+
+  const sessionToken = createSession(user.id, req);
+  res.json({
+    legacyFallback: false,
+    firebaseEmail,
+    firebaseSecret: user.firebase_bridge_secret,
+    channel: user.email ? 'email' : 'phone',
+    token: sessionToken,
+  });
+});
+
+app.post('/api/auth/otp/login-with-code', (req: Request, res: Response) => {
+  const {challengeId, code} = req.body as {challengeId?: string; code?: string};
+  const cleanCode = String(code || '').replace(/\s+/g, '');
+  if (!challengeId || !/^\d{6}$/.test(cleanCode)) {
+    res.status(400).json({error: 'Enter the 6-digit code.'});
+    return;
+  }
+
+  const challenge = db
+    .prepare('SELECT * FROM otp_challenges WHERE id = ?')
+    .get(challengeId) as
+    | {
+        id: string;
+        channel: string;
+        destination: string;
+        purpose: string;
+        code_hash: string;
+        verified: number;
+        expires_at: string;
+        created_at: string;
+      }
+    | undefined;
+
+  if (!challenge || challenge.verified === 1 || challenge.code_hash === 'USED' || challenge.purpose !== 'login') {
+    res.status(400).json({error: 'Code already used or not found. Please tap Resend Code.'});
+    return;
+  }
+
+  const lockKey = buildOtpLockKey(challenge.channel, challenge.destination, 'login');
+  const lockout = checkOtpLockout(lockKey);
+  if (lockout.blocked) {
+    db.prepare('DELETE FROM otp_challenges WHERE id = ?').run(challenge.id);
+    res.status(429).json({
+      code: 'OTP_LOCKED',
+      retryAfterSeconds: lockout.retryAfterSeconds,
+      error: `Too many wrong attempts. Blocked for 10 minutes (${formatRetryTime(lockout.retryAfterSeconds)} left).`,
+    });
+    return;
+  }
+
+  if (new Date(challenge.expires_at).getTime() < Date.now()) {
+    db.prepare('DELETE FROM otp_challenges WHERE id = ?').run(challenge.id);
+    res.status(400).json({
+      code: 'OTP_EXPIRED',
+      error: 'Code expired (5 minutes limit). Please tap Resend Code.',
+    });
+    return;
+  }
+
+  if (!verifyPassword(cleanCode, challenge.code_hash)) {
+    db.prepare('UPDATE otp_challenges SET attempts = attempts + 1 WHERE id = ?').run(challenge.id);
+    const fail = recordOtpFailure(lockKey);
+    if (fail.locked) {
+      db.prepare('DELETE FROM otp_challenges WHERE id = ?').run(challenge.id);
+      res.status(429).json({
+        code: 'OTP_LOCKED',
+        retryAfterSeconds: fail.retryAfterSeconds,
+        error: 'Wrong Code. Too many wrong attempts — blocked for 10 minutes.',
+      });
+      return;
+    }
+    res.status(400).json({
+      code: 'WRONG_CODE',
+      remainingAttempts: fail.remainingAttempts,
+      error: `Wrong Code (${fail.remainingAttempts} ${fail.remainingAttempts === 1 ? 'try' : 'tries'} left)`,
+    });
+    return;
+  }
+
+  // Valid! Immediately delete challenge (strict one-time use) and clear lockout
+  clearOtpLockout(lockKey);
+  const auditHash = computeOtpAuditHash(challenge.id, challenge.destination, cleanCode);
+  db.prepare('DELETE FROM otp_challenges WHERE id = ?').run(challenge.id);
+
+  const user =
+    challenge.channel === 'email'
+      ? (db.prepare('SELECT * FROM users WHERE lower(email) = ?').get(challenge.destination) as UserRow | undefined)
+      : findUserByPhone(challenge.destination);
+
+  if (!user) {
+    res.status(404).json({error: 'No account found for this email or phone number.'});
+    return;
+  }
+
+  const firebaseEmail = user.firebase_bridge_email || user.email;
+  if (!firebaseEmail || !user.firebase_bridge_secret) {
+    res.status(400).json({
+      code: 'GOOGLE_OR_LEGACY_ACCOUNT',
+      error:
+        'This older account was created with Google or before OTP login. Please tap "Continue with Google" or sign in with your password once.',
+    });
+    return;
+  }
+
+  const sessionToken = createSession(user.id, req);
+  res.json({
+    verified: true,
+    firebaseEmail,
+    firebaseSecret: user.firebase_bridge_secret,
+    token: sessionToken,
+    otpAudit: {
+      id: challenge.id,
+      email: challenge.destination,
+      codeHash: auditHash,
+      purpose: 'login',
+      createdAt: challenge.created_at,
+      expireAt: challenge.expires_at,
+    },
+  });
+});
+
+app.post('/api/auth/otp/reset-password', async (req: Request, res: Response) => {
+  const {channel, contact, verificationToken, firebaseIdToken, newPassword} = req.body as {
+    channel?: 'email' | 'phone';
+    contact?: string;
+    verificationToken?: string;
+    firebaseIdToken?: string;
+    newPassword?: string;
+  };
+
+  if (channel !== 'email' && channel !== 'phone') {
+    res.status(400).json({error: 'Invalid recovery channel.'});
+    return;
+  }
+  if (!newPassword || newPassword.length < 6) {
+    res.status(400).json({error: 'New password must be at least 6 characters long.'});
+    return;
+  }
+
+  let user: UserRow | undefined;
+
+  if (channel === 'email') {
+    const check = await validateRealEmailServer(contact || '');
+    if (!check.valid) {
+      res.status(400).json({error: check.error});
+      return;
+    }
+    if (!verificationToken || !verificationToken.trim()) {
+      res.status(401).json({error: 'Verify the 6-digit OTP code before changing your password.'});
+      return;
+    }
+
+    const challenge = db
+      .prepare(
+        `SELECT * FROM otp_challenges
+         WHERE verification_token = ? AND verified = 1 AND purpose = 'forgot' AND destination = ?`,
+      )
+      .get(verificationToken.trim(), check.email) as {id: string; expires_at: string} | undefined;
+
+    if (!challenge || new Date(challenge.expires_at).getTime() < Date.now()) {
+      if (challenge) {
+        db.prepare('DELETE FROM otp_challenges WHERE id = ?').run(challenge.id);
+      }
+      res.status(401).json({error: 'OTP verification expired. Please request a new 6-digit code.'});
+      return;
+    }
+
+    // Consume reset verification immediately (strict one-time use)
+    db.prepare('DELETE FROM otp_challenges WHERE id = ?').run(challenge.id);
+
+    user = db.prepare('SELECT * FROM users WHERE lower(email) = ?').get(check.email) as UserRow | undefined;
+  } else {
+    const phoneCheck = validateRealPhoneServer(contact || '');
+    if (!phoneCheck.valid) {
+      res.status(400).json({error: phoneCheck.error});
+      return;
+    }
+    if (!firebaseIdToken || !firebaseIdToken.trim()) {
+      res.status(401).json({error: 'Verify the 6-digit SMS OTP code before changing your password.'});
+      return;
+    }
+    const fb = await verifyFirebaseIdToken(firebaseIdToken.trim());
+    if (!fb || fb.phoneNumber !== phoneCheck.phone) {
+      res.status(401).json({error: 'Phone OTP verification invalid or expired. Please verify again.'});
+      return;
+    }
+    user = findUserByPhone(phoneCheck.phone);
+  }
+
+  if (!user) {
+    res.status(404).json({error: 'No account found for this email or phone number.'});
+    return;
+  }
+
+  const newHash = hashPassword(newPassword);
+  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(newHash, user.id);
+  db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
+  clearOtpLockout(buildOtpLockKey('password', (user.email || user.phone || '').toLowerCase(), 'login'));
+
+  res.json({
+    ok: true,
+    message: 'Password changed successfully. You can now sign in with your new password.',
   });
 });
 
@@ -1744,68 +2489,15 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res: Response) => {
   res.json({user: getProfileSummary(req.user!, req.user!.id)});
 });
 
-app.post('/api/auth/forgot-password', (req: Request, res: Response) => {
-  const {identifier} = req.body as {identifier?: string};
-  if (!identifier || !identifier.trim()) {
-    res.status(400).json({error: 'Enter your registered Gmail/email address or phone number.'});
-    return;
-  }
-
-  const user = findUserByIdentifier(identifier);
-  if (!user) {
-    res.status(404).json({error: 'No account found matching that email address or phone number.'});
-    return;
-  }
-
-  // Invalidate previous unused tokens for this user
-  db.prepare('UPDATE password_resets SET used = 1 WHERE user_id = ? AND used = 0').run(user.id);
-
-  const resetToken = crypto.randomBytes(20).toString('hex');
-  const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
-  db.prepare('INSERT INTO password_resets (token, user_id, expires_at) VALUES (?, ?, ?)').run(
-    resetToken,
-    user.id,
-    expiresAt,
-  );
-
-  res.json({
-    message: `Password reset link generated for ${maskDestination(user.email, user.phone)}. It expires in 30 minutes.`,
-    resetToken,
-    resetPath: `/reset-password?token=${resetToken}`,
-    maskedDestination: maskDestination(user.email, user.phone),
+app.post('/api/auth/forgot-password', (_req: Request, res: Response) => {
+  res.status(410).json({
+    error: 'Link-based password reset is disabled. Request a 6-digit OTP code via /api/auth/otp/send.',
   });
 });
 
-app.post('/api/auth/reset-password', (req: Request, res: Response) => {
-  const {token, newPassword} = req.body as {token?: string; newPassword?: string};
-  if (!token || !token.trim()) {
-    res.status(400).json({error: 'Reset token is required.'});
-    return;
-  }
-  if (!newPassword || newPassword.length < 6) {
-    res.status(400).json({error: 'New password must be at least 6 characters long.'});
-    return;
-  }
-
-  const row = db
-    .prepare(
-      `SELECT * FROM password_resets
-       WHERE token = ? AND used = 0 AND expires_at > datetime('now')`,
-    )
-    .get(token.trim()) as {token: string; user_id: number; expires_at: string; used: number} | undefined;
-
-  if (!row) {
-    res.status(400).json({error: 'This reset link or code is invalid or has expired. Request a new one.'});
-    return;
-  }
-
-  const newHash = hashPassword(newPassword);
-  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(newHash, row.user_id);
-  db.prepare('UPDATE password_resets SET used = 1 WHERE token = ?').run(row.token);
-  db.prepare('DELETE FROM sessions WHERE user_id = ?').run(row.user_id);
-
-  res.json({
-    message: 'Your password has been reset successfully. You can now sign in with your new password.',
+app.post('/api/auth/reset-password', (_req: Request, res: Response) => {
+  res.status(410).json({
+    error: 'Link-based password reset is disabled. Verify your 6-digit OTP code via /api/auth/otp/reset-password.',
   });
 });
 

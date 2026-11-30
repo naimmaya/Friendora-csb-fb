@@ -20,6 +20,7 @@ export interface UserProfile {
   status?: 'active' | 'suspended';
   is_suspended?: boolean;
   report_count?: number;
+  last_name_change_at?: string | null;
 }
 
 export interface CommentItem {

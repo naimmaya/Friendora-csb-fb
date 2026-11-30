@@ -259,7 +259,7 @@ function uploadToFirebaseStorageWithStallGuard(
     const stallTimer = window.setTimeout(() => {
       if (!settled && lastBytes === 0) {
         settled = true;
-        firebaseStorageBackoffUntil = Date.now() + 30_000;
+        firebaseStorageBackoffUntil = Date.now() + 10 * 60_000;
         try {
           task.cancel();
         } catch {
@@ -446,7 +446,7 @@ export async function uploadAttachmentReal(
     ? exactStoragePath.replace(/^\/+/, '')
     : `${cleanFolder}/${Date.now()}_${safeName}`;
 
-  // 1. Primary path: Real Firebase Storage resumable upload (posts/{postId}/video.mp4)
+  // 1. Primary path: Real Firebase Storage resumable upload
   if (Date.now() >= firebaseStorageBackoffUntil) {
     try {
       const downloadUrl = await uploadToFirebaseStorageWithStallGuard(
@@ -454,23 +454,81 @@ export async function uploadAttachmentReal(
         storagePath,
         mime,
         onProgress,
-        kind === 'video' ? 10000 : 5000,
+        kind === 'video' ? 6000 : 1800,
       );
       if (downloadUrl && downloadUrl.trim()) {
         firebaseStorageBackoffUntil = 0;
         return {
-          url: downloadUrl,
+          url: downloadUrl.trim(),
           name: rawName.slice(0, 180),
           size: preparedBlob.size,
           storageBacked: true,
         };
       }
     } catch {
-      // Fail over cleanly below without hanging
+      // Fail over cleanly to permanent Cloud Firestore storage below
     }
   }
 
-  // 2. Real Express server binary streaming upload (supports up to 100MB videos, voice, docs, photos)
+  // 2. Permanent Cloud Firestore storage for PHOTOS (NEVER ephemeral container /uploads/...!)
+  // Guarantees chat photos load reliably across all phones, browsers, Shared App URL, and restarts.
+  if (kind === 'image') {
+    try {
+      onProgress?.(55);
+      const imgFile =
+        preparedBlob instanceof File
+          ? preparedBlob
+          : new File([preparedBlob], safeName || 'photo.jpg', {type: mime || 'image/jpeg'});
+      const dataUrl = await compressImageForFirestore(imgFile, 'post');
+      onProgress?.(95);
+      return {
+        url: dataUrl,
+        name: rawName.slice(0, 180),
+        size: preparedBlob.size,
+        storageBacked: false,
+      };
+    } catch {
+      // Fall through if browser canvas failed on an exotic image format
+    }
+  }
+
+  // 3. Permanent Cloud Firestore chunked storage for VIDEOS (works everywhere, never breaks on restart)
+  if (kind === 'video') {
+    const mediaId = `chatvid_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const fsVideoUrl = await uploadVideoToFirestoreCloud(preparedBlob, {
+      mediaId,
+      mimeType: mime,
+      durationSec: 0,
+      onProgress,
+    });
+    return {
+      url: fsVideoUrl,
+      name: rawName.slice(0, 180),
+      size: preparedBlob.size,
+      storageBacked: false,
+    };
+  }
+
+  // 4. Permanent Cloud Firestore-safe Data URL for voice notes & small documents (<= 440 KB)
+  if ((kind === 'voice' || kind === 'document') && preparedBlob.size <= 440 * 1024) {
+    try {
+      onProgress?.(60);
+      const dataUrl = await blobToDataUrl(preparedBlob);
+      if (dataUrl.length <= 630000) {
+        onProgress?.(100);
+        return {
+          url: dataUrl,
+          name: rawName.slice(0, 180),
+          size: preparedBlob.size,
+          storageBacked: false,
+        };
+      }
+    } catch {
+      // Fall through to server streaming upload for larger docs/audio
+    }
+  }
+
+  // 5. Express server binary streaming fallback for large documents/long audio when Storage is unavailable
   try {
     const serverUrl = await uploadToServerWithProgress(
       preparedBlob,
@@ -485,52 +543,12 @@ export async function uploadAttachmentReal(
       storageBacked: false,
     };
   } catch (serverErr) {
-    // 3. Permanent Firestore-safe fallback for images (compressed <= 450KB JPEG data URL)
-    if (kind === 'image') {
-      try {
-        const imgFile =
-          preparedBlob instanceof File
-            ? preparedBlob
-            : new File([preparedBlob], safeName || 'photo.jpg', {type: mime || 'image/jpeg'});
-        const dataUrl = await compressImageForFirestore(imgFile, 'post');
-        onProgress?.(100);
-        return {
-          url: dataUrl,
-          name: rawName.slice(0, 180),
-          size: preparedBlob.size,
-          storageBacked: false,
-        };
-      } catch {
-        // Fall through to throw error
-      }
-    }
-
-    // 4. Permanent Firestore-safe fallback for short voice notes & small documents
-    if ((kind === 'voice' || kind === 'document') && preparedBlob.size <= 440 * 1024) {
-      try {
-        const dataUrl = await blobToDataUrl(preparedBlob);
-        if (dataUrl.length <= 630000) {
-          onProgress?.(100);
-          return {
-            url: dataUrl,
-            name: rawName.slice(0, 180),
-            size: preparedBlob.size,
-            storageBacked: false,
-          };
-        }
-      } catch {
-        // Fall through to throw error
-      }
-    }
-
     const detail =
       serverErr instanceof Error && serverErr.message
         ? serverErr.message
-        : kind === 'video'
-          ? 'Video upload failed. Tap Retry to try again.'
-          : kind === 'voice'
-            ? 'Voice upload failed. Tap Retry to try again.'
-            : 'Upload failed. Tap Retry to try again.';
+        : kind === 'voice'
+          ? 'Voice upload failed. Tap Retry to try again.'
+          : 'Upload failed. Tap Retry to try again.';
     throw new Error(detail);
   }
 }

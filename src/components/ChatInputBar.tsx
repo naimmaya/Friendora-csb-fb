@@ -115,6 +115,7 @@ export function ChatInputBar({
   const [uploadProgress, setUploadProgress] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
   const [retryableUpload, setRetryableUpload] = useState<RetryableUpload | null>(null);
+  const [retryableText, setRetryableText] = useState<string | null>(null);
 
   // Real Microphone Permission State (synced with Browser Permissions API)
   const [micPermission, setMicPermission] = useState<'granted' | 'prompt' | 'denied' | 'unknown'>(
@@ -398,6 +399,17 @@ export function ChatInputBar({
         onProgress: (pct) => setUploadProgress(pct),
       });
 
+      setUploadingLabel(
+        job.kind === 'image'
+          ? 'Sending photo...'
+          : job.kind === 'video'
+            ? 'Sending video...'
+            : job.kind === 'voice'
+              ? 'Sending voice message...'
+              : 'Sending document...',
+      );
+      setUploadProgress(98);
+
       await onSend({
         content: job.caption,
         messageType: job.kind,
@@ -407,12 +419,20 @@ export function ChatInputBar({
         voiceDurationSec: job.voiceDurationSec,
       });
 
+      setUploadProgress(100);
       setStagedMedia(null);
       setDraft('');
       onTypingChange?.(false);
     } catch (err) {
       setRetryableUpload(job);
-      setError(err instanceof Error ? err.message : `Failed to send ${job.kind}.`);
+      const raw = err instanceof Error ? err.message : '';
+      const isQuota =
+        raw.toLowerCase().includes('quota') || raw.toLowerCase().includes('resource-exhausted');
+      setError(
+        isQuota
+          ? 'Firestore daily write limit reached. Try again after quota resets or upgrade plan.'
+          : raw || `Could not send ${job.kind} yet. Tap Retry.`,
+      );
     } finally {
       setSending(false);
       setUploadingLabel(null);
@@ -437,6 +457,33 @@ export function ChatInputBar({
     textInputRef.current?.focus();
   }
 
+  async function sendTextMessage(textToSend: string) {
+    const trimmed = textToSend.trim();
+    if (!trimmed || sending) return;
+    setSending(true);
+    setError(null);
+    setRetryableText(null);
+    setRetryableUpload(null);
+    try {
+      await onSend({content: trimmed, messageType: 'text'});
+      setDraft('');
+      setRetryableText(null);
+      onTypingChange?.(false);
+    } catch (err) {
+      setRetryableText(trimmed);
+      const raw = err instanceof Error ? err.message : '';
+      const isQuota =
+        raw.toLowerCase().includes('quota') || raw.toLowerCase().includes('resource-exhausted');
+      setError(
+        isQuota
+          ? 'Firestore daily write limit reached. Try again after quota resets or upgrade plan.'
+          : 'Message not delivered yet. Tap Retry to send.',
+      );
+    } finally {
+      setSending(false);
+    }
+  }
+
   async function handleFormSubmit(e: FormEvent) {
     e.preventDefault();
     if (sending) return;
@@ -455,17 +502,7 @@ export function ChatInputBar({
 
     const trimmed = draft.trim();
     if (!trimmed) return;
-    setSending(true);
-    setError(null);
-    try {
-      await onSend({content: trimmed, messageType: 'text'});
-      setDraft('');
-      onTypingChange?.(false);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not send message.');
-    } finally {
-      setSending(false);
-    }
+    await sendTextMessage(trimmed);
   }
 
   async function handleFileSelected(
@@ -863,11 +900,22 @@ export function ChatInputBar({
                 <span>Retry</span>
               </button>
             )}
+            {!retryableUpload && retryableText && !sending && (
+              <button
+                type="button"
+                onClick={() => void sendTextMessage(retryableText)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1877F2] hover:bg-[#166FE5] text-white text-[11px] font-semibold cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Retry</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
                 setError(null);
                 setRetryableUpload(null);
+                setRetryableText(null);
               }}
               aria-label="Dismiss error"
               className="p-0.5 hover:bg-black/10 rounded cursor-pointer"

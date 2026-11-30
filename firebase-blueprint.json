@@ -22,6 +22,7 @@
         "isSuspended": { "type": "boolean" },
         "reportCount": { "type": "number" },
         "reportedByUids": { "type": "array" },
+        "lastNameChangeAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -782,6 +783,31 @@
         "reactedAt",
         "updatedAt"
       ]
+    },
+    "OtpVerificationRecord": {
+      "title": "OtpVerificationRecord",
+      "description": "Owner-only verified OTP audit record storing hashed code metadata (email, codeHash, purpose, createdAt, expireAt).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "codeHash": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "purpose": { "type": "string", "enum": ["signup", "login", "forgot"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expireAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "email", "codeHash", "purpose", "createdAt", "expireAt"]
     }
   },
   "firestore": {
@@ -908,6 +934,10 @@
     "/stories/{storyId}/reactions/{userId}": {
       "schema": { "$ref": "#/entities/StoryReaction" },
       "description": "Real-time user reactions (like, love, haha, wow, sad, angry) on a story."
+    },
+    "/otpCodes/{otpId}": {
+      "schema": { "$ref": "#/entities/OtpVerificationRecord" },
+      "description": "Owner-only verified OTP audit records (hashed code metadata, createdAt, expireAt)."
     }
   }
 }

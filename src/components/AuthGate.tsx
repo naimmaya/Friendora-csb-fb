@@ -1,4 +1,4 @@
-import {useEffect, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import type {FormEvent, MouseEvent} from 'react';
 import type {ConfirmationResult, User as FirebaseUser} from 'firebase/auth';
 import {
@@ -6,13 +6,13 @@ import {
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
+  Clock,
   ExternalLink,
   Eye,
   EyeOff,
   KeyRound,
   Loader2,
   Mail,
-  MailCheck,
   Moon,
   Phone,
   RefreshCw,
@@ -29,21 +29,38 @@ import {
 import {PRESET_COVERS} from '../lib/assets';
 import {COUNTRY_CODES, validateRealEmail, validateRealPhone} from '../lib/contactValidation';
 import {
-  checkCurrentUserEmailVerified,
   clearPhoneRecaptcha,
+  createFirebaseEmailAccountAfterOtp,
   FIREBASE_CONSOLE_AUTH_URL,
   formatFirestoreErrorMessage,
-  registerWithEmailAndSendVerification,
-  resendCurrentUserEmailVerification,
-  sendFirebasePasswordReset,
+  linkPhoneAccountEmailBridge,
   sendFirebasePhoneOtp,
   signInWithEmailFirebase,
   signInWithGooglePopup,
   signOutFirebase,
 } from '../lib/firebase';
 import {ensureAndLoadUserProfile} from '../lib/firestoreStore';
+import {
+  checkPhoneAccountApi,
+  completeEmailSignupOtpApi,
+  completePhoneSignupOtpApi,
+  linkFirebaseUidApi,
+  loginWithCodeOtpApi,
+  OtpApiError,
+  passwordLoginOtpApi,
+  reportPhoneOtpAttemptApi,
+  resetPasswordWithOtpApi,
+  saveVerifiedOtpAuditToFirestore,
+  sendOtpCodeApi,
+  setAuthFlowHold,
+  syncFirebaseAccountApi,
+  verifyOtpCodeApi,
+  type OtpAuditMeta,
+} from '../lib/otpAuth';
 import type {AuthView, UserProfile} from '../types';
+import {ContactFormCard} from './ContactFormCard';
 import {Avatar, CoverImage} from './MediaImage';
+import {OtpCodeInput} from './OtpCodeInput';
 
 interface AuthGateProps {
   authView: AuthView;
@@ -55,6 +72,9 @@ interface AuthGateProps {
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
 }
+
+const OTP_EXPIRE_SECONDS = 300; // 5 minutes
+const OTP_RESEND_SECONDS = 60; // 60 seconds
 
 function GoogleMark() {
   return (
@@ -87,18 +107,20 @@ function getFirebaseErrorCode(err: unknown): string {
 }
 
 function mapFirebaseAuthError(err: unknown): {message: string; needsProviderEnable?: 'email' | 'phone'} {
+  if (err instanceof OtpApiError) {
+    return {message: err.message};
+  }
   const code = getFirebaseErrorCode(err);
   switch (code) {
     case 'auth/operation-not-allowed':
       return {
         message:
-          'Email/Password sign-in is not turned on in your Firebase project yet. Turn it on in Firebase Console (takes 10 seconds), or use Continue with Google below.',
+          'Email/Password sign-in is not turned on in your Firebase project yet. Enable it in Firebase Console or use Continue with Google.',
         needsProviderEnable: 'email',
       };
     case 'auth/email-already-in-use':
       return {
-        message:
-          'An account with this email already exists. Switch to Sign In and log in with your email and password.',
+        message: 'An account with this email already exists. Switch to Sign In to log in.',
       };
     case 'auth/invalid-email':
       return {message: 'Please enter a valid real email address (e.g. name@gmail.com).'};
@@ -107,37 +129,83 @@ function mapFirebaseAuthError(err: unknown): {message: string; needsProviderEnab
     case 'auth/invalid-credential':
     case 'auth/wrong-password':
     case 'auth/user-not-found':
-      return {message: 'Invalid email or password. Check your credentials or reset your password.'};
+      return {message: 'Invalid email/phone or password. Try again or use Login with Code.'};
     case 'auth/too-many-requests':
-      return {message: 'Too many attempts. Please wait a minute and try again.'};
+      return {message: 'Too many attempts. Please wait a few minutes and try again.'};
     case 'auth/popup-closed-by-user':
     case 'auth/cancelled-popup-request':
       return {message: 'Google sign-in popup was closed before finishing.'};
     case 'auth/popup-blocked':
       return {message: 'Browser blocked the Google sign-in popup. Please allow popups and try again.'};
+    case 'auth/unauthorized-domain':
+      return {
+        message:
+          'Google Sign-In is not authorized on this domain yet. Please sign in with Email OTP or authorize this domain in Firebase Console.',
+      };
+    case 'auth/web-storage-unsupported':
+      return {
+        message:
+          'Browser storage is restricted in this embedded view. Allow cookies/storage, open in a new tab, or sign in with Email OTP.',
+      };
+    case 'auth/internal-error':
+      return {message: 'Google sign-in was interrupted before completing. Please try again.'};
     case 'auth/network-request-failed':
       return {message: 'Network error contacting Firebase. Check your internet connection.'};
-    default:
-      return {message: formatFirestoreErrorMessage(err)};
+    default: {
+      const formatted = formatFirestoreErrorMessage(err);
+      if (/INTERNAL ASSERTION FAILED|Pending promise was never set/i.test(formatted)) {
+        return {message: 'Google sign-in popup was closed or interrupted. Please try again.'};
+      }
+      return {message: formatted};
+    }
   }
+}
+
+function formatTimerMMSS(seconds: number): string {
+  const clamped = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(clamped / 60);
+  const s = clamped % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function computePasswordStrength(password: string): number {
+  if (!password) return 0;
+  let s = 0;
+  if (password.length >= 6) s++;
+  if (password.length >= 10) s++;
+  if (/[A-Z]/.test(password) && /[a-z]/.test(password)) s++;
+  if (/\d/.test(password) && /[^A-Za-z0-9]/.test(password)) s++;
+  return Math.min(4, Math.max(1, s));
 }
 
 export function AuthGate({
   authView,
-  pendingVerificationUser,
   onPendingVerificationChange,
   onNavigateAuth,
   onAuthenticated,
   theme,
   onToggleTheme,
 }: AuthGateProps) {
-  // Login state
-  const [loginEmail, setLoginEmail] = useState('');
+  // ---- LOGIN STATE (Password OR Login with Code) ----
+  const [loginMode, setLoginMode] = useState<'password' | 'code'>('password');
+  const [loginIdentifier, setLoginIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [savedAccounts, setSavedAccounts] = useState<VaultAccountRecord[]>([]);
+  const [loginSuccessMsg, setLoginSuccessMsg] = useState<string | null>(null);
 
-  // Signup state
+  // Login with Code state
+  const [loginCodeChannel, setLoginCodeChannel] = useState<'email' | 'phone'>('email');
+  const [loginCodeEmail, setLoginCodeEmail] = useState('');
+  const [loginCodeCountry, setLoginCodeCountry] = useState('+880');
+  const [loginCodePhone, setLoginCodePhone] = useState('');
+  const [loginCodeSent, setLoginCodeSent] = useState(false);
+  const [loginCodeTarget, setLoginCodeTarget] = useState('');
+  const [loginCodeChallengeId, setLoginCodeChallengeId] = useState('');
+  const [loginPhoneConfirm, setLoginPhoneConfirm] = useState<ConfirmationResult | null>(null);
+  const [loginOtpDigits, setLoginOtpDigits] = useState('');
+
+  // ---- SIGNUP STATE (Name + Gmail/Phone + Password -> Send Code -> 6-box Verify) ----
   const [regMode, setRegMode] = useState<'email' | 'phone'>('email');
   const [regCountryCode, setRegCountryCode] = useState('+880');
   const [regName, setRegName] = useState('');
@@ -146,65 +214,42 @@ export function AuthGate({
   const [regPassword, setRegPassword] = useState('');
   const [showRegPassword, setShowRegPassword] = useState(false);
 
-  // Email verification gate state ("Check Gmail, code/link sent")
-  const [verifyingEmailUser, setVerifyingEmailUser] = useState<FirebaseUser | null>(
-    pendingVerificationUser || null,
-  );
-  const [pendingName, setPendingName] = useState('');
-  const [checkingVerified, setCheckingVerified] = useState(false);
-  const [resendingEmail, setResendingEmail] = useState(false);
-  const [resendCooldown, setResendCooldown] = useState(0);
-  const [verifyInfo, setVerifyInfo] = useState<string | null>(null);
+  // Signup OTP Step state
+  const [regOtpStep, setRegOtpStep] = useState(false);
+  const [regOtpTarget, setRegOtpTarget] = useState('');
+  const [regOtpChallengeId, setRegOtpChallengeId] = useState('');
+  const [regPhoneConfirm, setRegPhoneConfirm] = useState<ConfirmationResult | null>(null);
+  const [regOtpDigits, setRegOtpDigits] = useState('');
 
-  // Phone OTP state
-  const [phoneOtpSentTo, setPhoneOtpSentTo] = useState('');
-  const [phoneConfirm, setPhoneConfirm] = useState<ConfirmationResult | null>(null);
-  const [phoneCode, setPhoneCode] = useState('');
-  const [sendingPhoneCode, setSendingPhoneCode] = useState(false);
-  const [verifyingPhoneCode, setVerifyingPhoneCode] = useState(false);
-
-  // Forgot password state
+  // ---- FORGOT PASSWORD STATE (Step 1: Contact -> Step 2: 6-box Code -> Step 3: New Password) ----
+  const [forgotChannel, setForgotChannel] = useState<'email' | 'phone'>('email');
   const [forgotEmail, setForgotEmail] = useState('');
-  const [forgotSentMsg, setForgotSentMsg] = useState<string | null>(null);
+  const [forgotCountryCode, setForgotCountryCode] = useState('+880');
+  const [forgotPhone, setForgotPhone] = useState('');
+  const [forgotStep, setForgotStep] = useState<'contact' | 'verify' | 'new-password'>('contact');
+  const [forgotTarget, setForgotTarget] = useState('');
+  const [forgotChallengeId, setForgotChallengeId] = useState('');
+  const [forgotPhoneConfirm, setForgotPhoneConfirm] = useState<ConfirmationResult | null>(null);
+  const [forgotOtpDigits, setForgotOtpDigits] = useState('');
+  const [forgotVerificationToken, setForgotVerificationToken] = useState('');
+  const [forgotFirebaseIdToken, setForgotFirebaseIdToken] = useState('');
+  const [forgotNewPassword, setForgotNewPassword] = useState('');
+  const [forgotConfirmPassword, setForgotConfirmPassword] = useState('');
+  const [showForgotNewPassword, setShowForgotNewPassword] = useState(false);
+  const [showForgotConfirmPassword, setShowForgotConfirmPassword] = useState(false);
 
-  // Shared UI state
+  // ---- SHARED TIMERS & UI STATE ----
+  const [resendCooldown, setResendCooldown] = useState(0);
+  const [otpExpiresLeft, setOtpExpiresLeft] = useState(0);
+  const [otpWrongHighlight, setOtpWrongHighlight] = useState(false);
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [resending, setResending] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
+  const googleAuthInFlightRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [providerHelp, setProviderHelp] = useState<'email' | 'phone' | null>(null);
-
-  useEffect(() => {
-    setVerifyingEmailUser(pendingVerificationUser || null);
-  }, [pendingVerificationUser]);
-
-  // Automatically re-check verification when user returns from Gmail tab/app
-  useEffect(() => {
-    if (!verifyingEmailUser) return;
-    let active = true;
-    const handleReturn = async () => {
-      if (!active || document.visibilityState === 'hidden') return;
-      try {
-        const {verified, user, idToken} = await checkCurrentUserEmailVerified();
-        if (active && verified) {
-          await finalizeVerifiedUser(
-            user,
-            idToken,
-            'email_otp',
-            pendingName || user.displayName || undefined,
-          );
-        }
-      } catch {
-        // User can always click "I Verified" manually
-      }
-    };
-    window.addEventListener('focus', handleReturn);
-    document.addEventListener('visibilitychange', handleReturn);
-    return () => {
-      active = false;
-      window.removeEventListener('focus', handleReturn);
-      document.removeEventListener('visibilitychange', handleReturn);
-    };
-  }, [verifyingEmailUser, pendingName]);
+  const [contactModalOpen, setContactModalOpen] = useState(false);
 
   useEffect(() => {
     listVaultAccounts()
@@ -215,6 +260,7 @@ export function AuthGate({
     };
   }, []);
 
+  // 60s Resend Code countdown
   useEffect(() => {
     if (resendCooldown <= 0) return;
     const timer = window.setInterval(() => {
@@ -223,21 +269,61 @@ export function AuthGate({
     return () => window.clearInterval(timer);
   }, [resendCooldown]);
 
+  // 5-minute OTP validity countdown
+  useEffect(() => {
+    if (otpExpiresLeft <= 0) return;
+    const timer = window.setInterval(() => {
+      setOtpExpiresLeft((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [otpExpiresLeft]);
+
+  // Reset transient error/step state when switching top-level auth views
   useEffect(() => {
     setError(null);
     setProviderHelp(null);
-    setForgotSentMsg(null);
+    setInfoMsg(null);
+    setOtpWrongHighlight(false);
+    if (authView !== 'login') {
+      setLoginSuccessMsg(null);
+      setLoginCodeSent(false);
+      setLoginOtpDigits('');
+      setLoginPhoneConfirm(null);
+    }
+    if (authView !== 'register') {
+      setRegOtpStep(false);
+      setRegOtpDigits('');
+      setRegPhoneConfirm(null);
+    }
+    if (authView !== 'forgot-password' && authView !== 'reset-password') {
+      setForgotStep('contact');
+      setForgotOtpDigits('');
+      setForgotPhoneConfirm(null);
+      setForgotVerificationToken('');
+      setForgotFirebaseIdToken('');
+      setForgotNewPassword('');
+      setForgotConfirmPassword('');
+    }
   }, [authView]);
 
-  async function finalizeVerifiedUser(
+  async function finalizeAuthenticatedUser(
     fbUser: FirebaseUser,
     idToken: string,
     authMethod: 'google' | 'email_otp' | 'phone_otp',
-    nameOverride?: string,
+    opts?: {
+      nameOverride?: string;
+      phoneOverride?: string;
+      emailOverride?: string;
+      otpAudit?: OtpAuditMeta;
+    },
   ) {
-    // Load existing profile or write initial profile to Cloud Firestore FIRST!
+    if (opts?.otpAudit) {
+      await saveVerifiedOtpAuditToFirestore(fbUser, opts.otpAudit);
+    }
     const profile = await ensureAndLoadUserProfile(fbUser, {
-      name: nameOverride || fbUser.displayName || undefined,
+      name: opts?.nameOverride || fbUser.displayName || undefined,
+      phone: opts?.phoneOverride,
+      email: opts?.emailOverride,
       authMethod,
     });
     await saveAccountToVault({
@@ -246,20 +332,22 @@ export function AuthGate({
       firebaseUid: fbUser.uid,
       sessionToken: idToken,
     }).catch(() => {});
-    setVerifyingEmailUser(null);
     onPendingVerificationChange?.(null);
     onAuthenticated(profile, idToken);
   }
 
-  // ---- EMAIL + PASSWORD SIGN IN (FIREBASE AUTH + VERIFIED GATE) ----
-  async function handleLogin(e: FormEvent) {
+  // =========================================================================
+  // 1. LOGIN — PASSWORD (Gmail / Phone Number + Password)
+  // =========================================================================
+  async function handlePasswordLogin(e: FormEvent) {
     e.preventDefault();
     setError(null);
     setProviderHelp(null);
+    setLoginSuccessMsg(null);
 
-    const emailCheck = validateRealEmail(loginEmail);
-    if (!emailCheck.valid) {
-      setError(emailCheck.error);
+    const rawId = loginIdentifier.trim();
+    if (!rawId) {
+      setError('Enter your Gmail / email or phone number.');
       return;
     }
     if (!loginPassword) {
@@ -267,172 +355,129 @@ export function AuthGate({
       return;
     }
 
-    setLoading(true);
-    try {
-      const {user, emailVerified, idToken} = await signInWithEmailFirebase(
-        emailCheck.email,
-        loginPassword,
-      );
-
-      // STRICT GATE: Block app entry until emailVerified === true
-      if (!emailVerified) {
-        setVerifyingEmailUser(user);
-        onPendingVerificationChange?.(user);
-        setVerifyInfo(
-          `Your Gmail (${user.email}) is not verified yet. Open the verification link in Gmail, or click "Resend Code" below.`,
-        );
+    const looksLikeEmail = rawId.includes('@');
+    let normalizedIdentifier = rawId;
+    if (looksLikeEmail) {
+      const emailCheck = validateRealEmail(rawId);
+      if (!emailCheck.valid) {
+        setError(emailCheck.error);
         return;
       }
-
-      await finalizeVerifiedUser(user, idToken, 'email_otp');
-    } catch (err) {
-      const mapped = mapFirebaseAuthError(err);
-      setError(mapped.message);
-      if (mapped.needsProviderEnable) setProviderHelp(mapped.needsProviderEnable);
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  // ---- CREATE ACCOUNT WITH EMAIL + PASSWORD -> SEND FIREBASE EMAIL VERIFICATION ----
-  async function handleEmailRegister(e: FormEvent) {
-    e.preventDefault();
-    setError(null);
-    setProviderHelp(null);
-
-    const trimmedName = regName.trim();
-    if (trimmedName.length < 2) {
-      setError('Please enter your full name (at least 2 characters).');
-      return;
-    }
-
-    const emailCheck = validateRealEmail(regEmail);
-    if (!emailCheck.valid) {
-      setError(emailCheck.error);
-      return;
-    }
-
-    if (regPassword.length < 6) {
-      setError('Password must be at least 6 characters long.');
-      return;
+      normalizedIdentifier = emailCheck.email;
+    } else {
+      const phoneCheck = validateRealPhone(rawId, rawId.startsWith('+') ? '' : '+880');
+      if (!phoneCheck.valid) {
+        setError('Enter a valid Gmail address or phone number (with country code, e.g. +8801712345678).');
+        return;
+      }
+      normalizedIdentifier = phoneCheck.phone;
     }
 
     setLoading(true);
     try {
-      const {user} = await registerWithEmailAndSendVerification(
-        emailCheck.email,
-        regPassword,
-        trimmedName,
-      );
-      setPendingName(trimmedName);
-      setVerifyingEmailUser(user);
-      onPendingVerificationChange?.(user);
-      setResendCooldown(30);
-      setVerifyInfo(
-        `Verification link sent to ${emailCheck.email}. Open your Gmail Inbox (or Spam folder), click the link, then tap "I Verified" below.`,
-      );
-    } catch (err) {
-      const mapped = mapFirebaseAuthError(err);
-      setError(mapped.message);
-      if (mapped.needsProviderEnable) setProviderHelp(mapped.needsProviderEnable);
-    } finally {
-      setLoading(false);
-    }
-  }
+      const result = await passwordLoginOtpApi({
+        identifier: normalizedIdentifier,
+        password: loginPassword,
+      });
 
-  // ---- "I VERIFIED" BUTTON ON CHECK GMAIL SCREEN ----
-  async function handleConfirmEmailVerified() {
-    setError(null);
-    setCheckingVerified(true);
-    try {
-      const {verified, user, idToken} = await checkCurrentUserEmailVerified();
-      if (!verified) {
-        setError(
-          'Email is not verified yet. Please open the verification email in your Gmail Inbox/Spam, click the verification link, and then tap "I Verified" again.',
-        );
+      if (result.legacyFallback) {
+        if (!looksLikeEmail) {
+          setError('No account found with this phone number and password. Try "Login with Code" instead.');
+          return;
+        }
+        const {user, idToken} = await signInWithEmailFirebase(normalizedIdentifier, loginPassword);
+        void syncFirebaseAccountApi(idToken, user.displayName || undefined);
+        await finalizeAuthenticatedUser(user, idToken, 'email_otp');
         return;
       }
 
-      await finalizeVerifiedUser(
+      const {user, idToken} = await signInWithEmailFirebase(
+        result.firebaseEmail,
+        result.firebaseSecret,
+      );
+      await finalizeAuthenticatedUser(
         user,
         idToken,
-        'email_otp',
-        pendingName || user.displayName || undefined,
-      );
-    } catch (err) {
-      setError(formatFirestoreErrorMessage(err));
-    } finally {
-      setCheckingVerified(false);
-    }
-  }
-
-  // ---- "RESEND CODE" BUTTON ON CHECK GMAIL SCREEN ----
-  async function handleResendEmailVerification() {
-    if (resendCooldown > 0 || resendingEmail) return;
-    setError(null);
-    setResendingEmail(true);
-    try {
-      await resendCurrentUserEmailVerification();
-      setResendCooldown(30);
-      setVerifyInfo(
-        `Fresh verification link resent to ${verifyingEmailUser?.email || 'your Gmail'}. Check Inbox and Spam.`,
+        result.channel === 'phone' ? 'phone_otp' : 'email_otp',
       );
     } catch (err) {
       const mapped = mapFirebaseAuthError(err);
       setError(mapped.message);
+      if (mapped.needsProviderEnable) setProviderHelp(mapped.needsProviderEnable);
     } finally {
-      setResendingEmail(false);
+      setLoading(false);
     }
   }
 
-  async function handleCancelPendingVerification() {
-    await signOutFirebase();
-    setVerifyingEmailUser(null);
-    onPendingVerificationChange?.(null);
-    setVerifyInfo(null);
-    setError(null);
-  }
-
-  // ---- GOOGLE SIGN-IN / VERIFIED SIGN-UP (INSTANT) ----
-  async function handleGoogleAuth() {
+  // =========================================================================
+  // 2. LOGIN WITH CODE (Gmail OTP OR Firebase Phone Auth SMS OTP)
+  // =========================================================================
+  async function sendLoginCodeInternal(isResend: boolean) {
     setError(null);
     setProviderHelp(null);
-    setGoogleBusy(true);
-    try {
-      const {user, idToken} = await signInWithGooglePopup();
-      if (!user.emailVerified) {
-        setError('Your Google account must have a verified email address.');
+    setInfoMsg(null);
+    setOtpWrongHighlight(false);
+
+    if (loginCodeChannel === 'email') {
+      const trimmedEmail = loginCodeEmail.trim();
+      if (!trimmedEmail) {
+        setError('Please enter your Gmail or email address first.');
         return;
       }
-      await finalizeVerifiedUser(user, idToken, 'google', regName.trim() || undefined);
-    } catch (err) {
-      const mapped = mapFirebaseAuthError(err);
-      setError(mapped.message);
-    } finally {
-      setGoogleBusy(false);
+      const emailCheck = validateRealEmail(trimmedEmail);
+      if (!emailCheck.valid) {
+        setError(emailCheck.error);
+        return;
+      }
+      if (isResend) setResending(true);
+      else setLoading(true);
+      try {
+        const res = await sendOtpCodeApi({
+          channel: 'email',
+          contact: emailCheck.email,
+          purpose: 'login',
+        });
+        const displayDest = res.maskedDestination || res.destination || emailCheck.email;
+        setLoginCodeChallengeId(res.challengeId);
+        setLoginCodeTarget(emailCheck.email);
+        setLoginCodeSent(true);
+        setLoginOtpDigits('');
+        setResendCooldown(res.resendCooldownSeconds || OTP_RESEND_SECONDS);
+        setOtpExpiresLeft(res.expiresInSeconds || OTP_EXPIRE_SECONDS);
+        setInfoMsg(`6-digit login code sent to ${displayDest}. Check your inbox (or Spam) — valid for 5 minutes.`);
+      } catch (err) {
+        if (err instanceof OtpApiError && err.code === 'OTP_COOLDOWN' && err.retryAfterSeconds) {
+          setResendCooldown(err.retryAfterSeconds);
+        }
+        setError(mapFirebaseAuthError(err).message);
+      } finally {
+        setLoading(false);
+        setResending(false);
+      }
+      return;
     }
-  }
 
-  // ---- PHONE OTP (FIREBASE PHONE AUTH) ----
-  async function handleSendPhoneCode() {
-    setError(null);
-    setProviderHelp(null);
-    const phoneCheck = validateRealPhone(regPhone, regCountryCode);
+    // Phone Login with Code (Real Firebase Phone Auth SMS)
+    const phoneCheck = validateRealPhone(loginCodePhone, loginCodeCountry);
     if (!phoneCheck.valid) {
       setError(phoneCheck.error);
       return;
     }
-
-    setSendingPhoneCode(true);
+    if (isResend) setResending(true);
+    else setLoading(true);
     try {
+      await checkPhoneAccountApi({phone: phoneCheck.phone, purpose: 'login'});
       const confirmation = await sendFirebasePhoneOtp(
         phoneCheck.phone,
         'firebase-recaptcha-container',
       );
-      setPhoneConfirm(confirmation);
-      setPhoneOtpSentTo(phoneCheck.phone);
-      setPhoneCode('');
-      setResendCooldown(30);
+      setLoginPhoneConfirm(confirmation);
+      setLoginCodeTarget(phoneCheck.phone);
+      setLoginCodeSent(true);
+      setLoginOtpDigits('');
+      setResendCooldown(OTP_RESEND_SECONDS);
+      setOtpExpiresLeft(OTP_EXPIRE_SECONDS);
+      setInfoMsg(`6-digit SMS login code sent to ${phoneCheck.phone}. Valid for 5 minutes.`);
     } catch (err) {
       const code = getFirebaseErrorCode(err);
       if (
@@ -442,63 +487,528 @@ export function AuthGate({
       ) {
         setProviderHelp('phone');
         setError(
-          'Firebase Phone SMS Auth is not enabled yet. Enable Phone provider in Firebase Console, or create your account with Gmail instead.',
+          'Firebase Phone SMS Auth is not enabled yet. Enable Phone provider in Firebase Console, or switch to Gmail.',
         );
       } else {
         setError(mapFirebaseAuthError(err).message);
       }
     } finally {
-      setSendingPhoneCode(false);
+      setLoading(false);
+      setResending(false);
     }
   }
 
-  async function handleVerifyPhoneCode(e: FormEvent) {
+  async function handleLoginWithCodeSubmit(e: FormEvent) {
     e.preventDefault();
-    setError(null);
-    if (!phoneConfirm) {
-      setError('Click "Send Code" first to receive your SMS verification code.');
+    if (!loginCodeSent) {
+      await sendLoginCodeInternal(false);
       return;
     }
-    const clean = phoneCode.replace(/\s+/g, '');
-    if (!/^\d{6}$/.test(clean)) {
-      setError('Enter the 6-digit SMS code sent to your phone.');
-      return;
-    }
-    setVerifyingPhoneCode(true);
-    try {
-      const cred = await phoneConfirm.confirm(clean);
-      const idToken = await cred.user.getIdToken(true);
-      await finalizeVerifiedUser(cred.user, idToken, 'phone_otp', regName.trim() || undefined);
-    } catch (err) {
-      const code = getFirebaseErrorCode(err);
-      if (code === 'auth/invalid-verification-code') {
-        setError('Incorrect 6-digit SMS code. Check your message and try again.');
-      } else if (code === 'auth/code-expired') {
-        setError('Code expired. Click "Send Code" to request a fresh SMS code.');
-      } else {
-        setError(formatFirestoreErrorMessage(err));
-      }
-    } finally {
-      setVerifyingPhoneCode(false);
-    }
-  }
 
-  // ---- FORGOT PASSWORD (REAL FIREBASE EMAIL RESET) ----
-  async function handleForgotSubmit(e: FormEvent) {
-    e.preventDefault();
     setError(null);
-    setForgotSentMsg(null);
-    const check = validateRealEmail(forgotEmail);
-    if (!check.valid) {
-      setError(check.error);
+    setOtpWrongHighlight(false);
+
+    if (otpExpiresLeft <= 0) {
+      setError('Code expired (5 minutes limit). Please tap Resend Code.');
       return;
     }
+
+    const cleanCode = loginOtpDigits.replace(/\D/g, '');
+    if (cleanCode.length !== 6) {
+      setError('Enter all 6 digits of your login code.');
+      return;
+    }
+
     setLoading(true);
     try {
-      await sendFirebasePasswordReset(check.email);
-      setForgotSentMsg(
-        `Password reset email sent to ${check.email}. Check your Gmail Inbox or Spam folder to set a new password.`,
+      if (loginCodeChannel === 'email') {
+        const res = await loginWithCodeOtpApi({
+          challengeId: loginCodeChallengeId,
+          code: cleanCode,
+        });
+        const {user, idToken} = await signInWithEmailFirebase(
+          res.firebaseEmail,
+          res.firebaseSecret,
+        );
+        await finalizeAuthenticatedUser(user, idToken, 'email_otp', {
+          otpAudit: res.otpAudit,
+        });
+        return;
+      }
+
+      if (!loginPhoneConfirm) {
+        setError('Tap Resend Code to get a fresh SMS code.');
+        return;
+      }
+      const cred = await loginPhoneConfirm.confirm(cleanCode);
+      const idToken = await cred.user.getIdToken(true);
+      void reportPhoneOtpAttemptApi({phone: loginCodeTarget, purpose: 'login', success: true}).catch(() => {});
+      void syncFirebaseAccountApi(idToken, cred.user.displayName || undefined);
+      await finalizeAuthenticatedUser(cred.user, idToken, 'phone_otp', {
+        phoneOverride: loginCodeTarget,
+      });
+    } catch (err) {
+      const fbCode = getFirebaseErrorCode(err);
+      if (fbCode === 'auth/invalid-verification-code') {
+        setOtpWrongHighlight(true);
+        try {
+          const attempt = await reportPhoneOtpAttemptApi({
+            phone: loginCodeTarget,
+            purpose: 'login',
+            success: false,
+          });
+          setError(attempt.error || 'Wrong Code');
+        } catch (lockErr) {
+          setError(mapFirebaseAuthError(lockErr).message);
+          setLoginCodeSent(false);
+          setLoginPhoneConfirm(null);
+        }
+      } else if (fbCode === 'auth/code-expired') {
+        setError('Code expired (5 minutes limit). Please tap Resend Code.');
+      } else {
+        if (err instanceof OtpApiError && (err.code === 'WRONG_CODE' || err.code === 'OTP_LOCKED')) {
+          setOtpWrongHighlight(true);
+          if (err.code === 'OTP_LOCKED') {
+            setLoginCodeSent(false);
+            setLoginOtpDigits('');
+          }
+        }
+        setError(mapFirebaseAuthError(err).message);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  // =========================================================================
+  // 3. SIGNUP — OTP CODE (Name + Gmail/Phone + Password -> Send Code -> Verify)
+  // =========================================================================
+  async function sendSignupCodeInternal(isResend: boolean) {
+    setError(null);
+    setProviderHelp(null);
+    setInfoMsg(null);
+    setOtpWrongHighlight(false);
+
+    const trimmedName = regName.trim();
+    if (trimmedName.length < 2) {
+      setError('Please enter your full name (at least 2 characters).');
+      return;
+    }
+    if (regPassword.length < 6) {
+      setError('Password must be at least 6 characters long.');
+      return;
+    }
+
+    if (regMode === 'email') {
+      const trimmedEmail = regEmail.trim();
+      if (!trimmedEmail) {
+        setError('Please enter your Gmail or email address first.');
+        return;
+      }
+      const emailCheck = validateRealEmail(trimmedEmail);
+      if (!emailCheck.valid) {
+        setError(emailCheck.error);
+        return;
+      }
+      if (isResend) setResending(true);
+      else setLoading(true);
+      try {
+        const res = await sendOtpCodeApi({
+          channel: 'email',
+          contact: emailCheck.email,
+          purpose: 'signup',
+        });
+        const displayDest = res.maskedDestination || res.destination || emailCheck.email;
+        setRegOtpChallengeId(res.challengeId);
+        setRegOtpTarget(emailCheck.email);
+        setRegOtpStep(true);
+        setRegOtpDigits('');
+        setResendCooldown(res.resendCooldownSeconds || OTP_RESEND_SECONDS);
+        setOtpExpiresLeft(res.expiresInSeconds || OTP_EXPIRE_SECONDS);
+        setInfoMsg(`6-digit verification code sent to ${displayDest}. Check your inbox (or Spam) — valid for 5 minutes.`);
+      } catch (err) {
+        if (err instanceof OtpApiError && err.code === 'OTP_COOLDOWN' && err.retryAfterSeconds) {
+          setResendCooldown(err.retryAfterSeconds);
+        }
+        setError(mapFirebaseAuthError(err).message);
+      } finally {
+        setLoading(false);
+        setResending(false);
+      }
+      return;
+    }
+
+    // Phone Signup (Real Firebase Phone Auth SMS)
+    const phoneCheck = validateRealPhone(regPhone, regCountryCode);
+    if (!phoneCheck.valid) {
+      setError(phoneCheck.error);
+      return;
+    }
+    if (isResend) setResending(true);
+    else setLoading(true);
+    try {
+      await checkPhoneAccountApi({phone: phoneCheck.phone, purpose: 'signup'});
+      const confirmation = await sendFirebasePhoneOtp(
+        phoneCheck.phone,
+        'firebase-recaptcha-container',
       );
+      setRegPhoneConfirm(confirmation);
+      setRegOtpTarget(phoneCheck.phone);
+      setRegOtpStep(true);
+      setRegOtpDigits('');
+      setResendCooldown(OTP_RESEND_SECONDS);
+      setOtpExpiresLeft(OTP_EXPIRE_SECONDS);
+      setInfoMsg(`6-digit SMS code sent to ${phoneCheck.phone}. Valid for 5 minutes.`);
+    } catch (err) {
+      const code = getFirebaseErrorCode(err);
+      if (
+        code === 'auth/operation-not-allowed' ||
+        code === 'auth/billing-not-enabled' ||
+        code === 'auth/configuration-not-found'
+      ) {
+        setProviderHelp('phone');
+        setError(
+          'Firebase Phone SMS Auth is not enabled yet. Enable Phone provider in Firebase Console, or sign up with Gmail.',
+        );
+      } else {
+        setError(mapFirebaseAuthError(err).message);
+      }
+    } finally {
+      setLoading(false);
+      setResending(false);
+    }
+  }
+
+  async function handleSignupFormSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!regOtpStep) {
+      await sendSignupCodeInternal(false);
+      return;
+    }
+
+    setError(null);
+    setOtpWrongHighlight(false);
+
+    if (otpExpiresLeft <= 0) {
+      setError('Code expired (5 minutes limit). Please tap Resend Code.');
+      return;
+    }
+
+    const cleanCode = regOtpDigits.replace(/\D/g, '');
+    if (cleanCode.length !== 6) {
+      setError('Enter the 6-digit code sent to you.');
+      return;
+    }
+
+    const trimmedName = regName.trim();
+    setLoading(true);
+    setAuthFlowHold(true);
+    try {
+      if (regMode === 'email') {
+        // Step A: Verify 6-digit OTP on server (consumes OTP code immediately — one-time use)
+        const verified = await verifyOtpCodeApi({
+          challengeId: regOtpChallengeId,
+          code: cleanCode,
+          purpose: 'signup',
+        });
+
+        // Step B: Complete server signup & get unique Firebase Auth bridge secret
+        const completed = await completeEmailSignupOtpApi({
+          name: trimmedName,
+          email: regOtpTarget,
+          password: regPassword,
+          verificationToken: verified.verificationToken,
+        });
+
+        // Step C: Create real Firebase Auth user (NO verification link sent!)
+        const {user, idToken} = await createFirebaseEmailAccountAfterOtp(
+          completed.firebaseEmail,
+          completed.firebaseSecret,
+          trimmedName,
+        );
+        await linkFirebaseUidApi(idToken);
+        await finalizeAuthenticatedUser(user, idToken, 'email_otp', {
+          nameOverride: trimmedName,
+          emailOverride: regOtpTarget,
+          otpAudit: verified.otpAudit,
+        });
+        return;
+      }
+
+      // Phone Signup Verification via Real Firebase Phone Auth
+      if (!regPhoneConfirm) {
+        setError('Tap Resend Code to receive a new SMS code.');
+        return;
+      }
+      const cred = await regPhoneConfirm.confirm(cleanCode);
+      const idToken = await cred.user.getIdToken(true);
+      const completed = await completePhoneSignupOtpApi({
+        name: trimmedName,
+        phone: regOtpTarget,
+        password: regPassword,
+        firebaseIdToken: idToken,
+      });
+
+      // Link internal email/password bridge onto the SAME Firebase Phone UID so Phone+Password login works
+      await linkPhoneAccountEmailBridge(cred.user, completed.firebaseEmail, completed.firebaseSecret);
+      const freshToken = await cred.user.getIdToken(true);
+
+      await finalizeAuthenticatedUser(cred.user, freshToken, 'phone_otp', {
+        nameOverride: trimmedName,
+        phoneOverride: regOtpTarget,
+      });
+    } catch (err) {
+      const fbCode = getFirebaseErrorCode(err);
+      if (fbCode === 'auth/invalid-verification-code') {
+        setOtpWrongHighlight(true);
+        try {
+          const attempt = await reportPhoneOtpAttemptApi({
+            phone: regOtpTarget,
+            purpose: 'signup',
+            success: false,
+          });
+          setError(attempt.error || 'Wrong Code');
+        } catch (lockErr) {
+          setError(mapFirebaseAuthError(lockErr).message);
+          setRegOtpStep(false);
+          setRegPhoneConfirm(null);
+        }
+      } else if (fbCode === 'auth/code-expired') {
+        setError('Code expired (5 minutes limit). Please tap Resend Code.');
+      } else {
+        if (err instanceof OtpApiError && (err.code === 'WRONG_CODE' || err.code === 'OTP_LOCKED')) {
+          setOtpWrongHighlight(true);
+          if (err.code === 'OTP_LOCKED') {
+            setRegOtpStep(false);
+            setRegOtpDigits('');
+          }
+        }
+        const mapped = mapFirebaseAuthError(err);
+        setError(mapped.message);
+        if (mapped.needsProviderEnable) setProviderHelp(mapped.needsProviderEnable);
+      }
+    } finally {
+      setAuthFlowHold(false);
+      setLoading(false);
+    }
+  }
+
+  // =========================================================================
+  // 4. FORGOT PASSWORD — 3-STEP OTP CODE FLOW (NO LINK!)
+  // =========================================================================
+  async function sendForgotCodeInternal(isResend: boolean) {
+    setError(null);
+    setProviderHelp(null);
+    setInfoMsg(null);
+    setOtpWrongHighlight(false);
+
+    if (forgotChannel === 'email') {
+      const trimmedEmail = forgotEmail.trim();
+      if (!trimmedEmail) {
+        setError('Please enter your registered Gmail or email address first.');
+        return;
+      }
+      const emailCheck = validateRealEmail(trimmedEmail);
+      if (!emailCheck.valid) {
+        setError(emailCheck.error);
+        return;
+      }
+      if (isResend) setResending(true);
+      else setLoading(true);
+      try {
+        const res = await sendOtpCodeApi({
+          channel: 'email',
+          contact: emailCheck.email,
+          purpose: 'forgot',
+        });
+        const displayDest = res.maskedDestination || res.destination || emailCheck.email;
+        setForgotChallengeId(res.challengeId);
+        setForgotTarget(emailCheck.email);
+        setForgotStep('verify');
+        setForgotOtpDigits('');
+        setResendCooldown(res.resendCooldownSeconds || OTP_RESEND_SECONDS);
+        setOtpExpiresLeft(res.expiresInSeconds || OTP_EXPIRE_SECONDS);
+        setInfoMsg(`6-digit reset code sent to ${displayDest}. Check your inbox (or Spam) — valid for 5 minutes.`);
+      } catch (err) {
+        if (err instanceof OtpApiError && err.code === 'OTP_COOLDOWN' && err.retryAfterSeconds) {
+          setResendCooldown(err.retryAfterSeconds);
+        }
+        setError(mapFirebaseAuthError(err).message);
+      } finally {
+        setLoading(false);
+        setResending(false);
+      }
+      return;
+    }
+
+    // Phone Forgot Password (Real Firebase Phone Auth SMS)
+    const phoneCheck = validateRealPhone(forgotPhone, forgotCountryCode);
+    if (!phoneCheck.valid) {
+      setError(phoneCheck.error);
+      return;
+    }
+    if (isResend) setResending(true);
+    else setLoading(true);
+    try {
+      await checkPhoneAccountApi({phone: phoneCheck.phone, purpose: 'forgot'});
+      const confirmation = await sendFirebasePhoneOtp(
+        phoneCheck.phone,
+        'firebase-recaptcha-container',
+      );
+      setForgotPhoneConfirm(confirmation);
+      setForgotTarget(phoneCheck.phone);
+      setForgotStep('verify');
+      setForgotOtpDigits('');
+      setResendCooldown(OTP_RESEND_SECONDS);
+      setOtpExpiresLeft(OTP_EXPIRE_SECONDS);
+      setInfoMsg(`6-digit SMS reset code sent to ${phoneCheck.phone}. Valid for 5 minutes.`);
+    } catch (err) {
+      const code = getFirebaseErrorCode(err);
+      if (
+        code === 'auth/operation-not-allowed' ||
+        code === 'auth/billing-not-enabled' ||
+        code === 'auth/configuration-not-found'
+      ) {
+        setProviderHelp('phone');
+        setError(
+          'Firebase Phone SMS Auth is not enabled yet. Enable Phone provider in Firebase Console, or use Gmail.',
+        );
+      } else {
+        setError(mapFirebaseAuthError(err).message);
+      }
+    } finally {
+      setLoading(false);
+      setResending(false);
+    }
+  }
+
+  async function handleForgotVerifyCode(e: FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setOtpWrongHighlight(false);
+
+    if (otpExpiresLeft <= 0) {
+      setError('Code expired (5 minutes limit). Please tap Resend Code.');
+      return;
+    }
+
+    const cleanCode = forgotOtpDigits.replace(/\D/g, '');
+    if (cleanCode.length !== 6) {
+      setError('Enter the 6-digit code to continue.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      if (forgotChannel === 'email') {
+        const res = await verifyOtpCodeApi({
+          challengeId: forgotChallengeId,
+          code: cleanCode,
+          purpose: 'forgot',
+        });
+        setForgotVerificationToken(res.verificationToken);
+        setForgotStep('new-password');
+        setInfoMsg('Code verified! Enter your new password below.');
+        return;
+      }
+
+      if (!forgotPhoneConfirm) {
+        setError('Tap Resend Code to get a new SMS code.');
+        return;
+      }
+      // Hold auto-login while Phone Auth confirms identity for password reset
+      setAuthFlowHold(true);
+      try {
+        const cred = await forgotPhoneConfirm.confirm(cleanCode);
+        const idToken = await cred.user.getIdToken(true);
+        void reportPhoneOtpAttemptApi({phone: forgotTarget, purpose: 'forgot', success: true}).catch(() => {});
+        setForgotFirebaseIdToken(idToken);
+        setForgotStep('new-password');
+        setInfoMsg('Phone code verified! Enter your new password below.');
+      } finally {
+        // Sign out the temporary recovery Firebase session right after capturing verified idToken
+        await signOutFirebase();
+        setAuthFlowHold(false);
+      }
+    } catch (err) {
+      const fbCode = getFirebaseErrorCode(err);
+      if (fbCode === 'auth/invalid-verification-code') {
+        setOtpWrongHighlight(true);
+        try {
+          const attempt = await reportPhoneOtpAttemptApi({
+            phone: forgotTarget,
+            purpose: 'forgot',
+            success: false,
+          });
+          setError(attempt.error || 'Wrong Code');
+        } catch (lockErr) {
+          setError(mapFirebaseAuthError(lockErr).message);
+          setForgotStep('contact');
+          setForgotPhoneConfirm(null);
+        }
+      } else if (fbCode === 'auth/code-expired') {
+        setError('Code expired (5 minutes limit). Please tap Resend Code.');
+      } else {
+        if (err instanceof OtpApiError && (err.code === 'WRONG_CODE' || err.code === 'OTP_LOCKED')) {
+          setOtpWrongHighlight(true);
+          if (err.code === 'OTP_LOCKED') {
+            setForgotStep('contact');
+            setForgotOtpDigits('');
+          }
+        }
+        setError(mapFirebaseAuthError(err).message);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleForgotChangePassword(e: FormEvent) {
+    e.preventDefault();
+    setError(null);
+
+    if (forgotNewPassword.length < 6) {
+      setError('New password must be at least 6 characters long.');
+      return;
+    }
+    if (forgotNewPassword !== forgotConfirmPassword) {
+      setError('New Password and Confirm Password do not match.');
+      return;
+    }
+    if (forgotChannel === 'email' && !forgotVerificationToken) {
+      setError('Verify your 6-digit code first.');
+      setForgotStep('contact');
+      return;
+    }
+    if (forgotChannel === 'phone' && !forgotFirebaseIdToken) {
+      setError('Verify your 6-digit SMS code first.');
+      setForgotStep('contact');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      await resetPasswordWithOtpApi({
+        channel: forgotChannel,
+        contact: forgotTarget,
+        verificationToken: forgotChannel === 'email' ? forgotVerificationToken : undefined,
+        firebaseIdToken: forgotChannel === 'phone' ? forgotFirebaseIdToken : undefined,
+        newPassword: forgotNewPassword,
+      });
+
+      const targetToPrefill = forgotTarget;
+      setForgotStep('contact');
+      setForgotOtpDigits('');
+      setForgotVerificationToken('');
+      setForgotFirebaseIdToken('');
+      setForgotNewPassword('');
+      setForgotConfirmPassword('');
+
+      setLoginMode('password');
+      setLoginIdentifier(targetToPrefill);
+      setLoginPassword('');
+      setLoginSuccessMsg('Password changed successfully! Sign in with your new password.');
+      onNavigateAuth('login');
     } catch (err) {
       setError(mapFirebaseAuthError(err).message);
     } finally {
@@ -506,15 +1016,46 @@ export function AuthGate({
     }
   }
 
+  // ---- GOOGLE SIGN-IN (INSTANT) ----
+  async function handleGoogleAuth() {
+    if (googleAuthInFlightRef.current || googleBusy) return;
+    googleAuthInFlightRef.current = true;
+    setError(null);
+    setProviderHelp(null);
+    setGoogleBusy(true);
+    try {
+      const {user, idToken} = await signInWithGooglePopup();
+      if (!user.emailVerified) {
+        setError('Your Google account must have a verified email address.');
+        return;
+      }
+      void syncFirebaseAccountApi(idToken, regName.trim() || user.displayName || undefined);
+      await finalizeAuthenticatedUser(user, idToken, 'google', {
+        nameOverride: regName.trim() || undefined,
+      });
+    } catch (err) {
+      const mapped = mapFirebaseAuthError(err);
+      setError(mapped.message);
+    } finally {
+      googleAuthInFlightRef.current = false;
+      setGoogleBusy(false);
+    }
+  }
+
   function handleSelectSavedAccount(acc: VaultAccountRecord) {
     setError(null);
+    setLoginSuccessMsg(null);
     if (acc.email) {
-      setLoginEmail(acc.email);
+      setLoginIdentifier(acc.email);
+      setLoginCodeEmail(acc.email);
+    } else if (acc.phone) {
+      setLoginIdentifier(acc.phone);
     }
     if (acc.authMethod === 'google') {
       void handleGoogleAuth();
       return;
     }
+    setLoginMode('password');
     window.setTimeout(() => {
       document.getElementById('login-password')?.focus();
     }, 40);
@@ -526,18 +1067,15 @@ export function AuthGate({
     setSavedAccounts((prev) => prev.filter((item) => item.id !== vaultId));
   }
 
-  const regStrength = (() => {
-    if (!regPassword) return 0;
-    let s = 0;
-    if (regPassword.length >= 6) s++;
-    if (regPassword.length >= 10) s++;
-    if (/[A-Z]/.test(regPassword) && /[a-z]/.test(regPassword)) s++;
-    if (/\d/.test(regPassword) && /[^A-Za-z0-9]/.test(regPassword)) s++;
-    return Math.min(4, Math.max(1, s));
-  })();
+  const regStrength = computePasswordStrength(regPassword);
+  const forgotStrength = computePasswordStrength(forgotNewPassword);
 
-  const selectedCountry =
+  const selectedRegCountry =
     COUNTRY_CODES.find((c) => c.code === regCountryCode) || COUNTRY_CODES[0];
+  const selectedForgotCountry =
+    COUNTRY_CODES.find((c) => c.code === forgotCountryCode) || COUNTRY_CODES[0];
+  const selectedLoginCountry =
+    COUNTRY_CODES.find((c) => c.code === loginCodeCountry) || COUNTRY_CODES[0];
 
   return (
     <div className="min-h-screen bg-[#F4F6F9] dark:bg-[#0E1014] text-[#0F172A] dark:text-[#F1F5F9] flex flex-col">
@@ -554,49 +1092,65 @@ export function AuthGate({
             Verve
           </button>
 
-          {!verifyingEmailUser && (
-            <nav className="hidden sm:flex items-center gap-6 text-sm font-medium text-[#4B5563] dark:text-[#9CA3AF]">
-              <button
-                type="button"
-                onClick={() => onNavigateAuth('login')}
-                className={`hover:text-[#111827] dark:hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  authView === 'login' ? 'text-[#1877F2] dark:text-[#3B82F6] font-semibold' : ''
-                }`}
-              >
-                Sign In
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigateAuth('register')}
-                className={`hover:text-[#111827] dark:hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  authView === 'register' ? 'text-[#1877F2] dark:text-[#3B82F6] font-semibold' : ''
-                }`}
-              >
-                Create Account
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigateAuth('forgot-password')}
-                className={`hover:text-[#111827] dark:hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  authView === 'forgot-password'
-                    ? 'text-[#1877F2] dark:text-[#3B82F6] font-semibold'
-                    : ''
-                }`}
-              >
-                Password Recovery
-              </button>
-            </nav>
-          )}
+          <nav className="hidden sm:flex items-center gap-6 text-sm font-medium text-[#4B5563] dark:text-[#9CA3AF]">
+            <button
+              type="button"
+              onClick={() => onNavigateAuth('login')}
+              className={`hover:text-[#111827] dark:hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                authView === 'login' ? 'text-[#1877F2] dark:text-[#3B82F6] font-semibold' : ''
+              }`}
+            >
+              Sign In
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigateAuth('register')}
+              className={`hover:text-[#111827] dark:hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                authView === 'register' ? 'text-[#1877F2] dark:text-[#3B82F6] font-semibold' : ''
+              }`}
+            >
+              Create Account
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigateAuth('forgot-password')}
+              className={`hover:text-[#111827] dark:hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                authView === 'forgot-password' || authView === 'reset-password'
+                  ? 'text-[#1877F2] dark:text-[#3B82F6] font-semibold'
+                  : ''
+              }`}
+            >
+              Password Recovery
+            </button>
+            <button
+              type="button"
+              onClick={() => setContactModalOpen(true)}
+              className="hover:text-[#111827] dark:hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Contact Us
+            </button>
+          </nav>
 
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium text-[#374151] dark:text-[#D1D5DB] hover:bg-[#F0F2F5] dark:hover:bg-[#2E3035] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            <span>{theme === 'dark' ? 'Light' : 'Dark'}</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setContactModalOpen(true)}
+              className="sm:hidden inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold text-[#1877F2] dark:text-[#60A5FA] hover:bg-[#F0F2F5] dark:hover:bg-[#2E3035] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Mail className="w-4 h-4" />
+              <span>Contact</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium text-[#374151] dark:text-[#D1D5DB] hover:bg-[#F0F2F5] dark:hover:bg-[#2E3035] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              <span>{theme === 'dark' ? 'Light' : 'Dark'}</span>
+            </button>
+          </div>
         </div>
       </header>
 
@@ -613,7 +1167,7 @@ export function AuthGate({
                 Stay close to the people and moments that matter.
               </h1>
               <p className="text-base sm:text-lg text-[#4B5563] dark:text-[#9CA3AF] leading-relaxed">
-                Verified accounts saved permanently in Cloud Firestore. Share photos, videos, real-time messages, and Messenger-style audio &amp; video calls.
+                Verified accounts protected with 6-digit OTP codes. Share photos, videos, real-time messages, and Messenger-style audio &amp; video calls.
               </p>
             </div>
 
@@ -636,223 +1190,155 @@ export function AuthGate({
           {/* Right auth card */}
           <section className="lg:col-span-5 flex items-center">
             <div className="w-full bg-white dark:bg-[#16191F] border border-[#E5E8EE] dark:border-[#252A34] rounded-2xl p-6 sm:p-8 shadow-[0_8px_28px_rgba(15,23,42,0.06)] dark:shadow-[0_12px_32px_rgba(0,0,0,0.35)]">
-              {/* MANDATORY BLOCKING SCREEN: CHECK GMAIL, CODE/LINK SENT */}
-              {verifyingEmailUser ? (
-                <div className="space-y-5">
-                  <div className="w-14 h-14 rounded-2xl bg-[#EFF6FF] dark:bg-[#1E3A8A]/30 text-[#1877F2] dark:text-[#60A5FA] flex items-center justify-center">
-                    <MailCheck className="w-7 h-7" />
-                  </div>
+              {/* Switcher between Sign In and Create Account */}
+              {(authView === 'login' || authView === 'register') && (
+                <div
+                  role="tablist"
+                  aria-label="Authentication mode"
+                  className="grid grid-cols-2 gap-1 p-1 mb-6 rounded-xl bg-[#F0F2F5] dark:bg-[#121316]"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={authView === 'login'}
+                    onClick={() => onNavigateAuth('login')}
+                    className={`py-2.5 px-4 text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                      authView === 'login'
+                        ? 'bg-white dark:bg-[#2A2D32] text-[#111827] dark:text-white shadow-xs'
+                        : 'text-[#65676B] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-white'
+                    }`}
+                  >
+                    Sign In
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={authView === 'register'}
+                    onClick={() => onNavigateAuth('register')}
+                    className={`py-2.5 px-4 text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                      authView === 'register'
+                        ? 'bg-white dark:bg-[#2A2D32] text-[#111827] dark:text-white shadow-xs'
+                        : 'text-[#65676B] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-white'
+                    }`}
+                  >
+                    Create Account
+                  </button>
+                </div>
+              )}
 
+              {/* Success / Info banner */}
+              {(loginSuccessMsg || infoMsg) && (
+                <div className="mb-4 flex items-start gap-2.5 p-3.5 rounded-xl bg-[#ECFDF5] dark:bg-[#0F2E22] border border-[#A7F3D0] dark:border-[#166534] text-[#065F46] dark:text-[#A7F3D0] text-xs leading-relaxed">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-[#16A34A] dark:text-[#4ADE80]" />
+                  <span>{loginSuccessMsg || infoMsg}</span>
+                </div>
+              )}
+
+              {/* Error banner */}
+              {error && (
+                <div
+                  role="alert"
+                  className="mb-4 flex items-start gap-2.5 p-3.5 rounded-xl bg-[#FEF2F2] dark:bg-[#3B181A] border border-[#FECACA] dark:border-[#7F1D1D] text-[#B91C1C] dark:text-[#FCA5A5] text-sm"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div className="space-y-2 flex-1">
+                    <p>{error}</p>
+                    {providerHelp && (
+                      <a
+                        href={FIREBASE_CONSOLE_AUTH_URL}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 text-xs font-semibold underline text-[#B91C1C] dark:text-[#FCA5A5]"
+                      >
+                        <span>
+                          Open Firebase Sign-in Providers ({providerHelp === 'email' ? 'Email/Password' : 'Phone'})
+                        </span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* ============================================================
+                  VIEW 1: SIGN IN (Password OR Login with 6-digit Code)
+                 ============================================================ */}
+              {authView === 'login' && (
+                <div className="space-y-4">
                   <div>
                     <h2 className="text-xl font-display font-bold text-[#111827] dark:text-white">
-                      Check Gmail, code/link sent
+                      {loginMode === 'code' ? 'Login with Code' : 'Welcome back'}
                     </h2>
-                    <p className="text-sm text-[#4B5563] dark:text-[#9CA3AF] mt-1.5 leading-relaxed">
-                      We sent a Firebase verification email to{' '}
-                      <strong className="text-[#111827] dark:text-white">
-                        {verifyingEmailUser.email}
-                      </strong>
-                      . Open Gmail (check Spam/Promotions too), click the verification link, and then press{' '}
-                      <strong className="text-[#111827] dark:text-white">I Verified</strong> below to enter the app.
+                    <p className="text-sm text-[#65676B] dark:text-[#9CA3AF] mt-1">
+                      {loginMode === 'code'
+                        ? 'Get a 6-digit one-time code on your Gmail or phone number to sign in.'
+                        : 'Sign in with your Gmail / phone number and password, or use a 6-digit code.'}
                     </p>
                   </div>
 
-                  {verifyInfo && (
-                    <div className="flex items-start gap-2.5 p-3.5 rounded-xl bg-[#ECFDF5] dark:bg-[#0F2E22] border border-[#A7F3D0] dark:border-[#166534] text-[#065F46] dark:text-[#A7F3D0] text-xs leading-relaxed">
-                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-[#16A34A] dark:text-[#4ADE80]" />
-                      <span>{verifyInfo}</span>
-                    </div>
-                  )}
-
-                  {error && (
-                    <div
-                      role="alert"
-                      className="flex items-start gap-2.5 p-3.5 rounded-xl bg-[#FEF2F2] dark:bg-[#3B181A] border border-[#FECACA] dark:border-[#7F1D1D] text-[#B91C1C] dark:text-[#FCA5A5] text-sm"
-                    >
-                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                      <span>{error}</span>
-                    </div>
-                  )}
-
-                  <div className="space-y-2.5 pt-1">
-                    <button
-                      type="button"
-                      disabled={checkingVerified}
-                      onClick={handleConfirmEmailVerified}
-                      className="w-full h-11 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] dark:bg-[#2563EB] dark:hover:bg-[#1D4ED8] text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60 transition-colors cursor-pointer"
-                    >
-                      {checkingVerified ? (
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                      ) : (
-                        <ShieldCheck className="w-4 h-4" />
-                      )}
-                      <span>{checkingVerified ? 'Checking Gmail Verification...' : 'I Verified'}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={resendCooldown > 0 || resendingEmail}
-                      onClick={handleResendEmailVerification}
-                      className="w-full h-11 rounded-xl bg-[#F4F6F9] dark:bg-[#232732] hover:bg-[#E5E8EE] dark:hover:bg-[#2D3342] text-[#0F172A] dark:text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-50 transition-colors cursor-pointer"
-                    >
-                      {resendingEmail ? (
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                      ) : (
-                        <RefreshCw className="w-4 h-4" />
-                      )}
-                      <span>
-                        {resendCooldown > 0
-                          ? `Resend Code (${resendCooldown}s)`
-                          : 'Resend Code'}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={handleCancelPendingVerification}
-                      className="w-full py-2 text-xs font-medium text-[#64748B] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white transition-colors cursor-pointer"
-                    >
-                      Sign out and use a different email
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <>
-                  {/* Switcher between Sign In and Create Account */}
-                  {(authView === 'login' || authView === 'register') && (
-                    <div
-                      role="tablist"
-                      aria-label="Authentication mode"
-                      className="grid grid-cols-2 gap-1 p-1 mb-6 rounded-xl bg-[#F0F2F5] dark:bg-[#121316]"
-                    >
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={authView === 'login'}
-                        onClick={() => onNavigateAuth('login')}
-                        className={`py-2.5 px-4 text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                          authView === 'login'
-                            ? 'bg-white dark:bg-[#2A2D32] text-[#111827] dark:text-white shadow-xs'
-                            : 'text-[#65676B] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-white'
-                        }`}
-                      >
-                        Sign In
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={authView === 'register'}
-                        onClick={() => onNavigateAuth('register')}
-                        className={`py-2.5 px-4 text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                          authView === 'register'
-                            ? 'bg-white dark:bg-[#2A2D32] text-[#111827] dark:text-white shadow-xs'
-                            : 'text-[#65676B] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-white'
-                        }`}
-                      >
-                        Create Account
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Error banner */}
-                  {error && (
-                    <div
-                      role="alert"
-                      className="mb-4 flex items-start gap-2.5 p-3.5 rounded-xl bg-[#FEF2F2] dark:bg-[#3B181A] border border-[#FECACA] dark:border-[#7F1D1D] text-[#B91C1C] dark:text-[#FCA5A5] text-sm"
-                    >
-                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                      <div className="space-y-2 flex-1">
-                        <p>{error}</p>
-                        {providerHelp && (
-                          <a
-                            href={FIREBASE_CONSOLE_AUTH_URL}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1.5 text-xs font-semibold underline text-[#B91C1C] dark:text-[#FCA5A5]"
+                  {savedAccounts.length > 0 && loginMode === 'password' && (
+                    <div className="space-y-2 pb-1">
+                      <p className="text-xs font-semibold uppercase tracking-wider text-[#65676B] dark:text-[#9CA3AF]">
+                        Recent accounts ({savedAccounts.length})
+                      </p>
+                      <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
+                        {savedAccounts.map((acc) => (
+                          <div
+                            key={acc.id}
+                            onClick={() => handleSelectSavedAccount(acc)}
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                handleSelectSavedAccount(acc);
+                              }
+                            }}
+                            className="w-full px-3 py-2 rounded-xl bg-[#F8F9FA] dark:bg-[#121316] hover:bg-[#EFF6FF] dark:hover:bg-[#1E2430] border border-[#E5E8EE] dark:border-[#252A34] flex items-center justify-between gap-2.5 transition-colors cursor-pointer"
                           >
-                            <span>
-                              Open Firebase Sign-in Providers ({providerHelp === 'email' ? 'Email/Password' : 'Phone'})
-                            </span>
-                            <ExternalLink className="w-3.5 h-3.5" />
-                          </a>
-                        )}
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <Avatar src={acc.avatar_url} name={acc.name} size="sm" />
+                              <div className="min-w-0">
+                                <p className="text-sm font-semibold text-[#111827] dark:text-white truncate">
+                                  {acc.name}
+                                </p>
+                                <p className="text-xs text-[#65676B] dark:text-[#9CA3AF] truncate">
+                                  {acc.email || acc.phone || 'Verified account'}
+                                </p>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              title="Remove from list"
+                              aria-label={`Remove ${acc.name}`}
+                              onClick={(e) => handleRemoveSavedAccount(e, acc.id)}
+                              className="p-1 rounded-full text-[#94A3B8] hover:text-[#DC2626] hover:bg-[#FEE2E2] dark:hover:bg-[#3B181A] transition-colors cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
                       </div>
                     </div>
                   )}
 
-                  {/* VIEW 1: SIGN IN */}
-                  {authView === 'login' && (
-                    <form onSubmit={handleLogin} className="space-y-4">
-                      <div>
-                        <h2 className="text-xl font-display font-bold text-[#111827] dark:text-white">
-                          Welcome back
-                        </h2>
-                        <p className="text-sm text-[#65676B] dark:text-[#9CA3AF] mt-1">
-                          Sign in with your verified Gmail and password, or Continue with Google.
-                        </p>
-                      </div>
-
-                      {savedAccounts.length > 0 && (
-                        <div className="space-y-2 pb-1">
-                          <p className="text-xs font-semibold uppercase tracking-wider text-[#65676B] dark:text-[#9CA3AF]">
-                            Recent accounts ({savedAccounts.length})
-                          </p>
-                          <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
-                            {savedAccounts.map((acc) => (
-                              <div
-                                key={acc.id}
-                                onClick={() => handleSelectSavedAccount(acc)}
-                                role="button"
-                                tabIndex={0}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter' || e.key === ' ') {
-                                    e.preventDefault();
-                                    handleSelectSavedAccount(acc);
-                                  }
-                                }}
-                                className="w-full px-3 py-2 rounded-xl bg-[#F8F9FA] dark:bg-[#121316] hover:bg-[#EFF6FF] dark:hover:bg-[#1E2430] border border-[#E5E8EE] dark:border-[#252A34] flex items-center justify-between gap-2.5 transition-colors cursor-pointer"
-                              >
-                                <div className="flex items-center gap-2.5 min-w-0">
-                                  <Avatar src={acc.avatar_url} name={acc.name} size="sm" />
-                                  <div className="min-w-0">
-                                    <p className="text-sm font-semibold text-[#111827] dark:text-white truncate">
-                                      {acc.name}
-                                    </p>
-                                    <p className="text-xs text-[#65676B] dark:text-[#9CA3AF] truncate">
-                                      {acc.email || acc.phone || 'Verified account'}
-                                    </p>
-                                  </div>
-                                </div>
-                                <button
-                                  type="button"
-                                  title="Remove from list"
-                                  aria-label={`Remove ${acc.name}`}
-                                  onClick={(e) => handleRemoveSavedAccount(e, acc.id)}
-                                  className="p-1 rounded-full text-[#94A3B8] hover:text-[#DC2626] hover:bg-[#FEE2E2] dark:hover:bg-[#3B181A] transition-colors cursor-pointer"
-                                >
-                                  <X className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
+                  {loginMode === 'password' ? (
+                    <form onSubmit={handlePasswordLogin} className="space-y-4">
                       <div>
                         <label
-                          htmlFor="login-email"
+                          htmlFor="login-identifier"
                           className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
                         >
-                          Real Gmail / Email
+                          Gmail / Phone Number
                         </label>
                         <input
-                          id="login-email"
-                          type="email"
+                          id="login-identifier"
+                          type="text"
                           required
-                          autoComplete="email"
-                          value={loginEmail}
-                          onChange={(e) => setLoginEmail(e.target.value)}
-                          placeholder="name@gmail.com"
+                          autoComplete="username"
+                          value={loginIdentifier}
+                          onChange={(e) => setLoginIdentifier(e.target.value)}
+                          placeholder="name@gmail.com or +8801712345678"
                           className="w-full h-11 px-3.5 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-sm text-[#0F172A] dark:text-white placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
                         />
                       </div>
@@ -908,52 +1394,273 @@ export function AuthGate({
                         <span>{loading ? 'Signing in...' : 'Sign In'}</span>
                       </button>
 
-                      <div className="relative py-1">
-                        <div className="absolute inset-0 flex items-center">
-                          <div className="w-full border-t border-[#E5E8EE] dark:border-[#252A34]" />
-                        </div>
-                        <div className="relative flex justify-center text-xs">
-                          <span className="px-2.5 bg-white dark:bg-[#16191F] text-[#64748B] dark:text-[#94A3B8]">
-                            or
-                          </span>
-                        </div>
-                      </div>
-
                       <button
                         type="button"
                         disabled={loading || googleBusy}
-                        onClick={handleGoogleAuth}
-                        className="w-full h-11 rounded-xl bg-white dark:bg-[#1E222A] hover:bg-[#F8FAFC] dark:hover:bg-[#262B35] border border-[#CBD5E1] dark:border-[#334155] text-sm font-semibold text-[#0F172A] dark:text-white flex items-center justify-center gap-2.5 disabled:opacity-60 transition-colors cursor-pointer"
+                        onClick={() => {
+                          setError(null);
+                          setInfoMsg(null);
+                          setLoginSuccessMsg(null);
+                          setLoginMode('code');
+                          setLoginCodeSent(false);
+                          setLoginOtpDigits('');
+                          if (loginIdentifier.includes('@')) {
+                            setLoginCodeChannel('email');
+                            setLoginCodeEmail(loginIdentifier);
+                          }
+                        }}
+                        className="w-full h-11 rounded-xl bg-[#F4F6F9] dark:bg-[#232732] hover:bg-[#E5E8EE] dark:hover:bg-[#2D3342] text-[#0F172A] dark:text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60 transition-colors cursor-pointer"
                       >
-                        {googleBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <GoogleMark />}
-                        <span>{googleBusy ? 'Connecting Google...' : 'Continue with Google'}</span>
+                        <ShieldCheck className="w-4 h-4 text-[#1877F2] dark:text-[#60A5FA]" />
+                        <span>Login with Code</span>
                       </button>
+                    </form>
+                  ) : (
+                    <form onSubmit={handleLoginWithCodeSubmit} className="space-y-4">
+                      {!loginCodeSent ? (
+                        <>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-[#4B5563] dark:text-[#9CA3AF]">
+                              Send 6-digit code to:
+                            </span>
+                            <div className="inline-flex rounded-lg bg-[#F0F2F5] dark:bg-[#121316] p-0.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setLoginCodeChannel('email');
+                                  setError(null);
+                                }}
+                                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                                  loginCodeChannel === 'email'
+                                    ? 'bg-white dark:bg-[#2A2D32] text-[#0F172A] dark:text-white shadow-xs'
+                                    : 'text-[#64748B] dark:text-[#94A3B8]'
+                                }`}
+                              >
+                                <Mail className="w-3.5 h-3.5" />
+                                <span>Gmail</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setLoginCodeChannel('phone');
+                                  setError(null);
+                                }}
+                                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                                  loginCodeChannel === 'phone'
+                                    ? 'bg-white dark:bg-[#2A2D32] text-[#0F172A] dark:text-white shadow-xs'
+                                    : 'text-[#64748B] dark:text-[#94A3B8]'
+                                }`}
+                              >
+                                <Phone className="w-3.5 h-3.5" />
+                                <span>Phone</span>
+                              </button>
+                            </div>
+                          </div>
 
-                      <p className="text-center text-xs text-[#64748B] dark:text-[#94A3B8] pt-1">
-                        New to Verve?{' '}
-                        <button
-                          type="button"
-                          onClick={() => onNavigateAuth('register')}
-                          className="font-semibold text-[#1877F2] dark:text-[#60A5FA] hover:underline cursor-pointer"
-                        >
-                          Create a verified account
-                        </button>
-                      </p>
+                          {loginCodeChannel === 'email' ? (
+                            <div>
+                              <label
+                                htmlFor="login-code-email"
+                                className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
+                              >
+                                Registered Gmail / Email
+                              </label>
+                              <input
+                                id="login-code-email"
+                                type="email"
+                                required
+                                value={loginCodeEmail}
+                                onChange={(e) => setLoginCodeEmail(e.target.value)}
+                                placeholder="name@gmail.com"
+                                className="w-full h-11 px-3.5 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-sm text-[#0F172A] dark:text-white placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
+                              />
+                            </div>
+                          ) : (
+                            <div>
+                              <label
+                                htmlFor="login-code-phone"
+                                className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
+                              >
+                                Registered Phone Number
+                              </label>
+                              <div className="flex items-center gap-2">
+                                <select
+                                  value={loginCodeCountry}
+                                  onChange={(e) => setLoginCodeCountry(e.target.value)}
+                                  className="h-11 px-2.5 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-xs font-semibold text-[#0F172A] dark:text-white"
+                                >
+                                  {COUNTRY_CODES.map((c) => (
+                                    <option key={c.code} value={c.code}>
+                                      {c.label}
+                                    </option>
+                                  ))}
+                                </select>
+                                <input
+                                  id="login-code-phone"
+                                  type="tel"
+                                  required
+                                  value={loginCodePhone}
+                                  onChange={(e) => setLoginCodePhone(e.target.value)}
+                                  placeholder={selectedLoginCountry.placeholder}
+                                  className="flex-1 min-w-0 h-11 px-3 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-sm text-[#0F172A] dark:text-white placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          <button
+                            type="submit"
+                            disabled={loading}
+                            className="w-full h-11 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] dark:bg-[#2563EB] dark:hover:bg-[#1D4ED8] text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60 transition-colors cursor-pointer"
+                          >
+                            {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Mail className="w-4 h-4" />}
+                            <span>{loading ? 'Sending Code...' : 'Send Code'}</span>
+                          </button>
+                        </>
+                      ) : (
+                        <div className="space-y-4">
+                          <div className="flex items-center justify-between text-xs text-[#4B5563] dark:text-[#9CA3AF]">
+                            <span>
+                              Code sent to{' '}
+                              <strong className="text-[#0F172A] dark:text-white">{loginCodeTarget}</strong>
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-1 font-mono font-semibold ${
+                                otpExpiresLeft <= 0
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : 'text-[#1877F2] dark:text-[#60A5FA]'
+                              }`}
+                            >
+                              <Clock className="w-3.5 h-3.5" />
+                              {otpExpiresLeft > 0 ? formatTimerMMSS(otpExpiresLeft) : 'Expired'}
+                            </span>
+                          </div>
+
+                          <OtpCodeInput
+                            value={loginOtpDigits}
+                            onChange={(val) => {
+                              setLoginOtpDigits(val);
+                              setOtpWrongHighlight(false);
+                            }}
+                            disabled={loading}
+                            hasError={otpWrongHighlight}
+                            idPrefix="login-otp"
+                          />
+
+                          <button
+                            type="submit"
+                            disabled={loading || loginOtpDigits.length < 6 || otpExpiresLeft <= 0}
+                            className="w-full h-11 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] dark:bg-[#2563EB] dark:hover:bg-[#1D4ED8] text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60 transition-colors cursor-pointer"
+                          >
+                            {loading ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <ShieldCheck className="w-4 h-4" />
+                            )}
+                            <span>{loading ? 'Verifying...' : 'Verify'}</span>
+                          </button>
+
+                          <div className="flex items-center justify-between gap-2 pt-0.5">
+                            <button
+                              type="button"
+                              disabled={resendCooldown > 0 || resending}
+                              onClick={() => void sendLoginCodeInternal(true)}
+                              className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#1877F2] dark:text-[#60A5FA] disabled:text-[#94A3B8] hover:underline cursor-pointer disabled:cursor-not-allowed"
+                            >
+                              <RefreshCw className={`w-3.5 h-3.5 ${resending ? 'animate-spin' : ''}`} />
+                              <span>
+                                {resending
+                                  ? 'Resending...'
+                                  : resendCooldown > 0
+                                    ? `Resend Code - ${resendCooldown}s`
+                                    : 'Resend Code'}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setLoginCodeSent(false);
+                                setLoginOtpDigits('');
+                                setError(null);
+                                setInfoMsg(null);
+                              }}
+                              className="text-xs font-medium text-[#64748B] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white cursor-pointer"
+                            >
+                              Change contact
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLoginMode('password');
+                          setLoginCodeSent(false);
+                          setLoginOtpDigits('');
+                          setError(null);
+                          setInfoMsg(null);
+                        }}
+                        className="w-full py-1.5 text-xs font-semibold text-[#64748B] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white cursor-pointer"
+                      >
+                        Use Password instead
+                      </button>
                     </form>
                   )}
 
-                  {/* VIEW 2: CREATE VERIFIED ACCOUNT */}
-                  {authView === 'register' && (
-                    <div className="space-y-4">
-                      <div>
-                        <h2 className="text-xl font-display font-bold text-[#111827] dark:text-white">
-                          Create verified account
-                        </h2>
-                        <p className="text-sm text-[#65676B] dark:text-[#9CA3AF] mt-1">
-                          Sign up with your real Gmail (Firebase sends a verification link) or Phone OTP.
-                        </p>
-                      </div>
+                  <div className="relative py-1">
+                    <div className="absolute inset-0 flex items-center">
+                      <div className="w-full border-t border-[#E5E8EE] dark:border-[#252A34]" />
+                    </div>
+                    <div className="relative flex justify-center text-xs">
+                      <span className="px-2.5 bg-white dark:bg-[#16191F] text-[#64748B] dark:text-[#94A3B8]">
+                        or
+                      </span>
+                    </div>
+                  </div>
 
+                  <button
+                    type="button"
+                    disabled={loading || googleBusy}
+                    onClick={handleGoogleAuth}
+                    className="w-full h-11 rounded-xl bg-white dark:bg-[#1E222A] hover:bg-[#F8FAFC] dark:hover:bg-[#262B35] border border-[#CBD5E1] dark:border-[#334155] text-sm font-semibold text-[#0F172A] dark:text-white flex items-center justify-center gap-2.5 disabled:opacity-60 transition-colors cursor-pointer"
+                  >
+                    {googleBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <GoogleMark />}
+                    <span>{googleBusy ? 'Connecting Google...' : 'Continue with Google'}</span>
+                  </button>
+
+                  <p className="text-center text-xs text-[#64748B] dark:text-[#94A3B8] pt-1">
+                    New to Verve?{' '}
+                    <button
+                      type="button"
+                      onClick={() => onNavigateAuth('register')}
+                      className="font-semibold text-[#1877F2] dark:text-[#60A5FA] hover:underline cursor-pointer"
+                    >
+                      Create a verified account
+                    </button>
+                  </p>
+                </div>
+              )}
+
+              {/* ============================================================
+                  VIEW 2: CREATE ACCOUNT — 6-DIGIT OTP CODE SYSTEM (NO LINKS)
+                 ============================================================ */}
+              {authView === 'register' && (
+                <div className="space-y-4">
+                  <div>
+                    <h2 className="text-xl font-display font-bold text-[#111827] dark:text-white">
+                      {regOtpStep ? 'Enter 6-digit Code' : 'Create verified account'}
+                    </h2>
+                    <p className="text-sm text-[#65676B] dark:text-[#9CA3AF] mt-1">
+                      {regOtpStep
+                        ? `Enter the 6-digit code sent to ${regOtpTarget} to open your account.`
+                        : 'Enter your name, Gmail or phone number, and password to get a 6-digit verification code.'}
+                    </p>
+                  </div>
+
+                  {!regOtpStep ? (
+                    <form onSubmit={handleSignupFormSubmit} className="space-y-3.5">
                       {/* Email vs Phone mode toggle */}
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-semibold text-[#4B5563] dark:text-[#9CA3AF]">
@@ -995,208 +1702,214 @@ export function AuthGate({
                         </div>
                       </div>
 
+                      <div>
+                        <label
+                          htmlFor="reg-name"
+                          className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
+                        >
+                          Full Name
+                        </label>
+                        <input
+                          id="reg-name"
+                          type="text"
+                          required
+                          minLength={2}
+                          maxLength={60}
+                          value={regName}
+                          onChange={(e) => setRegName(e.target.value)}
+                          placeholder="Your full name"
+                          className="w-full h-11 px-3.5 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-sm text-[#0F172A] dark:text-white placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
+                        />
+                      </div>
+
                       {regMode === 'email' ? (
-                        <form onSubmit={handleEmailRegister} className="space-y-3.5">
-                          <div>
-                            <label
-                              htmlFor="reg-name"
-                              className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
-                            >
-                              Full Name
-                            </label>
-                            <input
-                              id="reg-name"
-                              type="text"
-                              required
-                              minLength={2}
-                              maxLength={60}
-                              value={regName}
-                              onChange={(e) => setRegName(e.target.value)}
-                              placeholder="Your full name"
-                              className="w-full h-11 px-3.5 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-sm text-[#0F172A] dark:text-white placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
-                            />
-                          </div>
-
-                          <div>
-                            <label
-                              htmlFor="reg-email"
-                              className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
-                            >
-                              Real Gmail / Email
-                            </label>
-                            <input
-                              id="reg-email"
-                              type="email"
-                              required
-                              autoComplete="email"
-                              value={regEmail}
-                              onChange={(e) => setRegEmail(e.target.value)}
-                              placeholder="name@gmail.com"
-                              className="w-full h-11 px-3.5 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-sm text-[#0F172A] dark:text-white placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
-                            />
-                          </div>
-
-                          <div>
-                            <label
-                              htmlFor="reg-password"
-                              className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
-                            >
-                              Password
-                            </label>
-                            <div className="relative">
-                              <input
-                                id="reg-password"
-                                type={showRegPassword ? 'text' : 'password'}
-                                required
-                                minLength={6}
-                                autoComplete="new-password"
-                                value={regPassword}
-                                onChange={(e) => setRegPassword(e.target.value)}
-                                placeholder="Create a password (min 6 chars)"
-                                className="w-full h-11 pl-3.5 pr-11 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-sm text-[#0F172A] dark:text-white placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => setShowRegPassword((v) => !v)}
-                                aria-label={showRegPassword ? 'Hide password' : 'Show password'}
-                                className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-[#64748B] dark:text-[#94A3B8] cursor-pointer"
-                              >
-                                {showRegPassword ? (
-                                  <EyeOff className="w-4 h-4" />
-                                ) : (
-                                  <Eye className="w-4 h-4" />
-                                )}
-                              </button>
-                            </div>
-                            {regPassword && (
-                              <div className="grid grid-cols-4 gap-1.5 mt-2">
-                                {[1, 2, 3, 4].map((step) => (
-                                  <div
-                                    key={step}
-                                    className={`h-1 rounded-full transition-colors ${
-                                      regStrength >= step
-                                        ? regStrength <= 1
-                                          ? 'bg-red-500'
-                                          : regStrength === 2
-                                            ? 'bg-amber-500'
-                                            : 'bg-emerald-500'
-                                        : 'bg-[#E5E8EE] dark:bg-[#252A34]'
-                                    }`}
-                                  />
-                                ))}
-                              </div>
-                            )}
-                          </div>
-
-                          <button
-                            type="submit"
-                            disabled={loading || googleBusy}
-                            className="w-full h-11 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] dark:bg-[#2563EB] dark:hover:bg-[#1D4ED8] text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60 transition-colors cursor-pointer"
+                        <div>
+                          <label
+                            htmlFor="reg-email"
+                            className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
                           >
-                            {loading ? (
-                              <Loader2 className="w-4 h-4 animate-spin" />
-                            ) : (
-                              <MailCheck className="w-4 h-4" />
-                            )}
-                            <span>
-                              {loading
-                                ? 'Creating & Sending Verification...'
-                                : 'Create Account & Send Gmail Verification'}
-                            </span>
-                          </button>
-                        </form>
+                            Real Gmail / Email
+                          </label>
+                          <input
+                            id="reg-email"
+                            type="email"
+                            required
+                            autoComplete="email"
+                            value={regEmail}
+                            onChange={(e) => setRegEmail(e.target.value)}
+                            placeholder="name@gmail.com"
+                            className="w-full h-11 px-3.5 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-sm text-[#0F172A] dark:text-white placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
+                          />
+                        </div>
                       ) : (
-                        <form onSubmit={handleVerifyPhoneCode} className="space-y-3.5">
-                          <div>
-                            <label
-                              htmlFor="reg-phone-name"
-                              className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
+                        <div>
+                          <label
+                            htmlFor="reg-phone"
+                            className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
+                          >
+                            Real Phone Number
+                          </label>
+                          <div className="flex items-center gap-2">
+                            <select
+                              value={regCountryCode}
+                              onChange={(e) => setRegCountryCode(e.target.value)}
+                              className="h-11 px-2.5 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-xs font-semibold text-[#0F172A] dark:text-white"
                             >
-                              Full Name
-                            </label>
+                              {COUNTRY_CODES.map((c) => (
+                                <option key={c.code} value={c.code}>
+                                  {c.label}
+                                </option>
+                              ))}
+                            </select>
                             <input
-                              id="reg-phone-name"
-                              type="text"
+                              id="reg-phone"
+                              type="tel"
                               required
-                              minLength={2}
-                              maxLength={60}
-                              value={regName}
-                              onChange={(e) => setRegName(e.target.value)}
-                              placeholder="Your full name"
-                              className="w-full h-11 px-3.5 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-sm text-[#0F172A] dark:text-white placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
+                              value={regPhone}
+                              onChange={(e) => setRegPhone(e.target.value)}
+                              placeholder={selectedRegCountry.placeholder}
+                              className="flex-1 min-w-0 h-11 px-3 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-sm text-[#0F172A] dark:text-white placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
                             />
                           </div>
-
-                          <div>
-                            <label
-                              htmlFor="reg-phone"
-                              className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
-                            >
-                              Real Phone Number
-                            </label>
-                            <div className="flex items-center gap-2">
-                              <select
-                                value={regCountryCode}
-                                onChange={(e) => setRegCountryCode(e.target.value)}
-                                className="h-11 px-2.5 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-xs font-semibold text-[#0F172A] dark:text-white"
-                              >
-                                {COUNTRY_CODES.map((c) => (
-                                  <option key={c.code} value={c.code}>
-                                    {c.label}
-                                  </option>
-                                ))}
-                              </select>
-                              <input
-                                id="reg-phone"
-                                type="tel"
-                                value={regPhone}
-                                onChange={(e) => setRegPhone(e.target.value)}
-                                placeholder={selectedCountry.placeholder}
-                                className="flex-1 min-w-0 h-11 px-3 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-sm text-[#0F172A] dark:text-white placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
-                              />
-                              <button
-                                type="button"
-                                disabled={sendingPhoneCode || resendCooldown > 0}
-                                onClick={handleSendPhoneCode}
-                                className="h-11 px-3.5 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-xs font-semibold whitespace-nowrap disabled:opacity-50 cursor-pointer"
-                              >
-                                {sendingPhoneCode
-                                  ? 'Sending...'
-                                  : resendCooldown > 0
-                                    ? `${resendCooldown}s`
-                                    : 'Send Code'}
-                              </button>
-                            </div>
-                          </div>
-
-                          {phoneConfirm && (
-                            <div className="space-y-2.5 p-3.5 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#E5E8EE] dark:border-[#252A34]">
-                              <p className="text-xs text-[#065F46] dark:text-[#6EE7B7] font-medium">
-                                SMS code sent to {phoneOtpSentTo}. Enter it below:
-                              </p>
-                              <div className="flex items-center gap-2">
-                                <input
-                                  type="text"
-                                  inputMode="numeric"
-                                  maxLength={6}
-                                  value={phoneCode}
-                                  onChange={(e) => setPhoneCode(e.target.value)}
-                                  placeholder="Enter 6-digit code"
-                                  className="flex-1 h-10 px-3 rounded-xl bg-white dark:bg-[#16191F] border border-[#CBD5E1] dark:border-[#334155] text-sm tracking-widest font-mono text-[#0F172A] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
-                                />
-                                <button
-                                  type="submit"
-                                  disabled={verifyingPhoneCode}
-                                  className="h-10 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
-                                >
-                                  {verifyingPhoneCode ? 'Verifying...' : 'Verify'}
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                        </form>
+                        </div>
                       )}
 
+                      <div>
+                        <label
+                          htmlFor="reg-password"
+                          className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
+                        >
+                          Password
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="reg-password"
+                            type={showRegPassword ? 'text' : 'password'}
+                            required
+                            minLength={6}
+                            autoComplete="new-password"
+                            value={regPassword}
+                            onChange={(e) => setRegPassword(e.target.value)}
+                            placeholder="Create a password (min 6 chars)"
+                            className="w-full h-11 pl-3.5 pr-11 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-sm text-[#0F172A] dark:text-white placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowRegPassword((v) => !v)}
+                            aria-label={showRegPassword ? 'Hide password' : 'Show password'}
+                            className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-[#64748B] dark:text-[#94A3B8] cursor-pointer"
+                          >
+                            {showRegPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                        {regPassword && (
+                          <div className="grid grid-cols-4 gap-1.5 mt-2">
+                            {[1, 2, 3, 4].map((step) => (
+                              <div
+                                key={step}
+                                className={`h-1 rounded-full transition-colors ${
+                                  regStrength >= step
+                                    ? regStrength <= 1
+                                      ? 'bg-red-500'
+                                      : regStrength === 2
+                                        ? 'bg-amber-500'
+                                        : 'bg-emerald-500'
+                                    : 'bg-[#E5E8EE] dark:bg-[#252A34]'
+                                }`}
+                              />
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={loading || googleBusy}
+                        className="w-full h-11 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] dark:bg-[#2563EB] dark:hover:bg-[#1D4ED8] text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60 transition-colors cursor-pointer"
+                      >
+                        {loading ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <ShieldCheck className="w-4 h-4" />
+                        )}
+                        <span>{loading ? 'Sending 6-Digit Code...' : 'Send Code'}</span>
+                      </button>
+                    </form>
+                  ) : (
+                    <form onSubmit={handleSignupFormSubmit} className="space-y-4">
+                      <div className="flex items-center justify-between text-xs text-[#4B5563] dark:text-[#9CA3AF]">
+                        <span className="font-medium">6-digit OTP Code</span>
+                        <span
+                          className={`inline-flex items-center gap-1 font-mono font-semibold ${
+                            otpExpiresLeft <= 0
+                              ? 'text-red-600 dark:text-red-400'
+                              : 'text-[#1877F2] dark:text-[#60A5FA]'
+                          }`}
+                        >
+                          <Clock className="w-3.5 h-3.5" />
+                          {otpExpiresLeft > 0 ? `Expires in ${formatTimerMMSS(otpExpiresLeft)}` : 'Expired'}
+                        </span>
+                      </div>
+
+                      <OtpCodeInput
+                        value={regOtpDigits}
+                        onChange={(val) => {
+                          setRegOtpDigits(val);
+                          setOtpWrongHighlight(false);
+                        }}
+                        disabled={loading}
+                        hasError={otpWrongHighlight}
+                        idPrefix="signup-otp"
+                      />
+
+                      <button
+                        type="submit"
+                        disabled={loading || regOtpDigits.length < 6 || otpExpiresLeft <= 0}
+                        className="w-full h-11 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] dark:bg-[#2563EB] dark:hover:bg-[#1D4ED8] text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60 transition-colors cursor-pointer"
+                      >
+                        {loading ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <ShieldCheck className="w-4 h-4" />
+                        )}
+                        <span>{loading ? 'Verifying & Creating Account...' : 'Verify'}</span>
+                      </button>
+
+                      <div className="flex items-center justify-between gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          disabled={resendCooldown > 0 || resending}
+                          onClick={() => void sendSignupCodeInternal(true)}
+                          className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#1877F2] dark:text-[#60A5FA] disabled:text-[#94A3B8] hover:underline cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${resending ? 'animate-spin' : ''}`} />
+                          <span>
+                            {resending
+                              ? 'Resending...'
+                              : resendCooldown > 0
+                                ? `Resend Code - ${resendCooldown}s`
+                                : 'Resend Code'}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRegOtpStep(false);
+                            setRegOtpDigits('');
+                            setError(null);
+                            setInfoMsg(null);
+                          }}
+                          className="text-xs font-medium text-[#64748B] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white cursor-pointer"
+                        >
+                          Edit details
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {!regOtpStep && (
+                    <>
                       <div className="relative py-1">
                         <div className="absolute inset-0 flex items-center">
                           <div className="w-full border-t border-[#E5E8EE] dark:border-[#252A34]" />
@@ -1216,7 +1929,7 @@ export function AuthGate({
                       >
                         {googleBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <GoogleMark />}
                         <span>
-                          {googleBusy ? 'Verifying with Google...' : 'Continue with Google (Instant Verified)'}
+                          {googleBusy ? 'Verifying with Google...' : 'Continue with Google'}
                         </span>
                       </button>
 
@@ -1230,57 +1943,142 @@ export function AuthGate({
                           Sign In
                         </button>
                       </p>
-                    </div>
+                    </>
                   )}
+                </div>
+              )}
 
-                  {/* VIEW 3: FORGOT PASSWORD */}
-                  {(authView === 'forgot-password' || authView === 'reset-password') && (
-                    <form onSubmit={handleForgotSubmit} className="space-y-4">
-                      <button
-                        type="button"
-                        onClick={() => onNavigateAuth('login')}
-                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#64748B] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white cursor-pointer"
-                      >
-                        <ArrowLeft className="w-3.5 h-3.5" />
-                        <span>Back to Sign In</span>
-                      </button>
+              {/* ============================================================
+                  VIEW 3: FORGOT PASSWORD — 3-STEP OTP CODE FLOW (NO LINKS)
+                 ============================================================ */}
+              {(authView === 'forgot-password' || authView === 'reset-password') && (
+                <div className="space-y-4">
+                  <button
+                    type="button"
+                    onClick={() => onNavigateAuth('login')}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#64748B] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>Back to Sign In</span>
+                  </button>
 
-                      <div>
-                        <div className="w-11 h-11 rounded-xl bg-[#EFF6FF] dark:bg-[#1E3A8A]/30 text-[#1877F2] dark:text-[#60A5FA] flex items-center justify-center mb-3">
-                          <KeyRound className="w-5 h-5" />
+                  <div>
+                    <div className="w-11 h-11 rounded-xl bg-[#EFF6FF] dark:bg-[#1E3A8A]/30 text-[#1877F2] dark:text-[#60A5FA] flex items-center justify-center mb-3">
+                      <KeyRound className="w-5 h-5" />
+                    </div>
+                    <h2 className="text-xl font-display font-bold text-[#111827] dark:text-white">
+                      {forgotStep === 'contact'
+                        ? 'Forgot Password?'
+                        : forgotStep === 'verify'
+                          ? 'Enter 6-digit Code'
+                          : 'Set New Password'}
+                    </h2>
+                    <p className="text-sm text-[#65676B] dark:text-[#9CA3AF] mt-1">
+                      {forgotStep === 'contact'
+                        ? 'Enter your registered Gmail or phone number to receive a 6-digit reset code.'
+                        : forgotStep === 'verify'
+                          ? `Enter the 6-digit code sent to ${forgotTarget} to unlock password reset.`
+                          : 'Create a strong new password for your account.'}
+                    </p>
+                  </div>
+
+                  {/* Step 1: Enter Gmail or Phone Number */}
+                  {forgotStep === 'contact' && (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void sendForgotCodeInternal(false);
+                      }}
+                      className="space-y-4"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-[#4B5563] dark:text-[#9CA3AF]">
+                          Receive code via:
+                        </span>
+                        <div className="inline-flex rounded-lg bg-[#F0F2F5] dark:bg-[#121316] p-0.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setForgotChannel('email');
+                              setError(null);
+                            }}
+                            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                              forgotChannel === 'email'
+                                ? 'bg-white dark:bg-[#2A2D32] text-[#0F172A] dark:text-white shadow-xs'
+                                : 'text-[#64748B] dark:text-[#94A3B8]'
+                            }`}
+                          >
+                            <Mail className="w-3.5 h-3.5" />
+                            <span>Gmail / Email</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setForgotChannel('phone');
+                              setError(null);
+                            }}
+                            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                              forgotChannel === 'phone'
+                                ? 'bg-white dark:bg-[#2A2D32] text-[#0F172A] dark:text-white shadow-xs'
+                                : 'text-[#64748B] dark:text-[#94A3B8]'
+                            }`}
+                          >
+                            <Phone className="w-3.5 h-3.5" />
+                            <span>Phone SMS</span>
+                          </button>
                         </div>
-                        <h2 className="text-xl font-display font-bold text-[#111827] dark:text-white">
-                          Reset your password
-                        </h2>
-                        <p className="text-sm text-[#65676B] dark:text-[#9CA3AF] mt-1">
-                          Enter your registered Gmail address and Firebase will send a real password reset link.
-                        </p>
                       </div>
 
-                      {forgotSentMsg && (
-                        <div className="flex items-start gap-2.5 p-3.5 rounded-xl bg-[#ECFDF5] dark:bg-[#0F2E22] border border-[#A7F3D0] dark:border-[#166534] text-[#065F46] dark:text-[#A7F3D0] text-xs leading-relaxed">
-                          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-[#16A34A] dark:text-[#4ADE80]" />
-                          <span>{forgotSentMsg}</span>
+                      {forgotChannel === 'email' ? (
+                        <div>
+                          <label
+                            htmlFor="forgot-email"
+                            className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
+                          >
+                            Registered Gmail / Email
+                          </label>
+                          <input
+                            id="forgot-email"
+                            type="email"
+                            required
+                            value={forgotEmail}
+                            onChange={(e) => setForgotEmail(e.target.value)}
+                            placeholder="name@gmail.com"
+                            className="w-full h-11 px-3.5 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-sm text-[#0F172A] dark:text-white placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
+                          />
+                        </div>
+                      ) : (
+                        <div>
+                          <label
+                            htmlFor="forgot-phone"
+                            className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
+                          >
+                            Registered Phone Number
+                          </label>
+                          <div className="flex items-center gap-2">
+                            <select
+                              value={forgotCountryCode}
+                              onChange={(e) => setForgotCountryCode(e.target.value)}
+                              className="h-11 px-2.5 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-xs font-semibold text-[#0F172A] dark:text-white"
+                            >
+                              {COUNTRY_CODES.map((c) => (
+                                <option key={c.code} value={c.code}>
+                                  {c.label}
+                                </option>
+                              ))}
+                            </select>
+                            <input
+                              id="forgot-phone"
+                              type="tel"
+                              required
+                              value={forgotPhone}
+                              onChange={(e) => setForgotPhone(e.target.value)}
+                              placeholder={selectedForgotCountry.placeholder}
+                              className="flex-1 min-w-0 h-11 px-3 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-sm text-[#0F172A] dark:text-white placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
+                            />
+                          </div>
                         </div>
                       )}
-
-                      <div>
-                        <label
-                          htmlFor="forgot-email"
-                          className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
-                        >
-                          Registered Gmail / Email
-                        </label>
-                        <input
-                          id="forgot-email"
-                          type="email"
-                          required
-                          value={forgotEmail}
-                          onChange={(e) => setForgotEmail(e.target.value)}
-                          placeholder="name@gmail.com"
-                          className="w-full h-11 px-3.5 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-sm text-[#0F172A] dark:text-white placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
-                        />
-                      </div>
 
                       <button
                         type="submit"
@@ -1288,16 +2086,208 @@ export function AuthGate({
                         className="w-full h-11 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60 transition-colors cursor-pointer"
                       >
                         {loading && <Loader2 className="w-4 h-4 animate-spin" />}
-                        <span>{loading ? 'Sending Reset Link...' : 'Send Reset Email'}</span>
+                        <span>{loading ? 'Sending 6-Digit Code...' : 'Send Code'}</span>
                       </button>
                     </form>
                   )}
-                </>
+
+                  {/* Step 2: Enter 6-digit OTP Code */}
+                  {forgotStep === 'verify' && (
+                    <form onSubmit={handleForgotVerifyCode} className="space-y-4">
+                      <div className="flex items-center justify-between text-xs text-[#4B5563] dark:text-[#9CA3AF]">
+                        <span className="font-medium">6-digit Reset Code</span>
+                        <span
+                          className={`inline-flex items-center gap-1 font-mono font-semibold ${
+                            otpExpiresLeft <= 0
+                              ? 'text-red-600 dark:text-red-400'
+                              : 'text-[#1877F2] dark:text-[#60A5FA]'
+                          }`}
+                        >
+                          <Clock className="w-3.5 h-3.5" />
+                          {otpExpiresLeft > 0 ? `Expires in ${formatTimerMMSS(otpExpiresLeft)}` : 'Expired'}
+                        </span>
+                      </div>
+
+                      <OtpCodeInput
+                        value={forgotOtpDigits}
+                        onChange={(val) => {
+                          setForgotOtpDigits(val);
+                          setOtpWrongHighlight(false);
+                        }}
+                        disabled={loading}
+                        hasError={otpWrongHighlight}
+                        idPrefix="forgot-otp"
+                      />
+
+                      <button
+                        type="submit"
+                        disabled={loading || forgotOtpDigits.length < 6 || otpExpiresLeft <= 0}
+                        className="w-full h-11 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60 transition-colors cursor-pointer"
+                      >
+                        {loading ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <ShieldCheck className="w-4 h-4" />
+                        )}
+                        <span>{loading ? 'Verifying Code...' : 'Verify'}</span>
+                      </button>
+
+                      <div className="flex items-center justify-between gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          disabled={resendCooldown > 0 || resending}
+                          onClick={() => void sendForgotCodeInternal(true)}
+                          className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#1877F2] dark:text-[#60A5FA] disabled:text-[#94A3B8] hover:underline cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${resending ? 'animate-spin' : ''}`} />
+                          <span>
+                            {resending
+                              ? 'Resending...'
+                              : resendCooldown > 0
+                                ? `Resend Code - ${resendCooldown}s`
+                                : 'Resend Code'}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setForgotStep('contact');
+                            setForgotOtpDigits('');
+                            setError(null);
+                            setInfoMsg(null);
+                          }}
+                          className="text-xs font-medium text-[#64748B] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white cursor-pointer"
+                        >
+                          Change contact
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {/* Step 3: Set New Password + Confirm Password (ONLY after OTP verified) */}
+                  {forgotStep === 'new-password' && (
+                    <form onSubmit={handleForgotChangePassword} className="space-y-4">
+                      <div>
+                        <label
+                          htmlFor="forgot-new-password"
+                          className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
+                        >
+                          New Password
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="forgot-new-password"
+                            type={showForgotNewPassword ? 'text' : 'password'}
+                            required
+                            minLength={6}
+                            autoComplete="new-password"
+                            value={forgotNewPassword}
+                            onChange={(e) => setForgotNewPassword(e.target.value)}
+                            placeholder="Enter new password (min 6 chars)"
+                            className="w-full h-11 pl-3.5 pr-11 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-sm text-[#0F172A] dark:text-white placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowForgotNewPassword((v) => !v)}
+                            aria-label={showForgotNewPassword ? 'Hide password' : 'Show password'}
+                            className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-[#64748B] dark:text-[#94A3B8] cursor-pointer"
+                          >
+                            {showForgotNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                        {forgotNewPassword && (
+                          <div className="grid grid-cols-4 gap-1.5 mt-2">
+                            {[1, 2, 3, 4].map((step) => (
+                              <div
+                                key={step}
+                                className={`h-1 rounded-full transition-colors ${
+                                  forgotStrength >= step
+                                    ? forgotStrength <= 1
+                                      ? 'bg-red-500'
+                                      : forgotStrength === 2
+                                        ? 'bg-amber-500'
+                                        : 'bg-emerald-500'
+                                    : 'bg-[#E5E8EE] dark:bg-[#252A34]'
+                                }`}
+                              />
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="forgot-confirm-password"
+                          className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
+                        >
+                          Confirm Password
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="forgot-confirm-password"
+                            type={showForgotConfirmPassword ? 'text' : 'password'}
+                            required
+                            minLength={6}
+                            autoComplete="new-password"
+                            value={forgotConfirmPassword}
+                            onChange={(e) => setForgotConfirmPassword(e.target.value)}
+                            placeholder="Re-enter your new password"
+                            className="w-full h-11 pl-3.5 pr-11 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-sm text-[#0F172A] dark:text-white placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowForgotConfirmPassword((v) => !v)}
+                            aria-label={showForgotConfirmPassword ? 'Hide password' : 'Show password'}
+                            className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-[#64748B] dark:text-[#94A3B8] cursor-pointer"
+                          >
+                            {showForgotConfirmPassword ? (
+                              <EyeOff className="w-4 h-4" />
+                            ) : (
+                              <Eye className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={loading}
+                        className="w-full h-11 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60 transition-colors cursor-pointer"
+                      >
+                        {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <KeyRound className="w-4 h-4" />}
+                        <span>{loading ? 'Changing Password...' : 'Change Password'}</span>
+                      </button>
+                    </form>
+                  )}
+                </div>
               )}
             </div>
           </section>
         </div>
       </main>
+
+      {contactModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setContactModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md bg-white dark:bg-[#16191F] border border-[#E5E8EE] dark:border-[#252A34] rounded-2xl p-6 shadow-2xl relative"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => setContactModalOpen(false)}
+              aria-label="Close contact form"
+              className="absolute right-4 top-4 w-8 h-8 rounded-full flex items-center justify-center text-[#64748B] hover:bg-[#F0F2F5] dark:hover:bg-[#232732] transition-colors cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+            <ContactFormCard />
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -22,6 +22,7 @@ import {
   declineIncomingCallDoc,
   endCallInFirestore,
   formatCallDuration,
+  notifyIncomingCallInBackground,
   requestCallMedia,
   switchCameraTrack,
   type ActiveCallHandles,
@@ -159,24 +160,56 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     setLocalStreamVersion((v) => v + 1);
   };
 
-  const attachRemoteMedia = (stream: MediaStream) => {
-    remoteStreamRef.current = stream;
-    const videoTracks = stream
-      .getVideoTracks()
-      .filter((t) => t.readyState === 'live');
-    setHasRemoteVideo(videoTracks.length > 0 && callType === 'video');
-    setRemoteStreamVersion((v) => v + 1);
+  const unlockCallAudioPlayback = () => {
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as {webkitAudioContext?: typeof AudioContext}).webkitAudioContext;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        if (ctx.state === 'suspended') {
+          void ctx.resume().catch(() => {});
+        }
+        const buffer = ctx.createBuffer(1, 1, 22050);
+        const src = ctx.createBufferSource();
+        src.buffer = buffer;
+        src.connect(ctx.destination);
+        src.start(0);
+        window.setTimeout(() => {
+          void ctx.close().catch(() => {});
+        }, 300);
+      }
+    } catch {
+      // Ignore if AudioContext cannot start
+    }
+
+    const audioEl = remoteAudioRef.current;
+    if (audioEl) {
+      audioEl.muted = false;
+      audioEl.volume = speakerOn ? 1.0 : 0.35;
+      if (audioEl.srcObject) {
+        void audioEl
+          .play()
+          .then(() => setAudioBlocked(false))
+          .catch(() => {});
+      }
+    }
   };
 
-  const tryPlayRemoteAudio = () => {
+  const applyRemoteAudioStream = (stream: MediaStream) => {
     const audioEl = remoteAudioRef.current;
-    const stream = remoteStreamRef.current;
-    if (!audioEl || !stream) return;
-    if (audioEl.srcObject !== stream) {
-      audioEl.srcObject = stream;
-    }
+    if (!audioEl) return;
+    const audioTracks = stream.getAudioTracks().filter((t) => t.readyState !== 'ended');
+    if (audioTracks.length === 0) return;
+
+    audioTracks.forEach((t) => {
+      t.enabled = true;
+    });
+    // Always bind a dedicated audio-only MediaStream so mobile Safari/Chrome play remote voice reliably
+    const audioOnlyStream = new MediaStream(audioTracks);
+    audioEl.srcObject = audioOnlyStream;
     audioEl.muted = false;
-    audioEl.volume = speakerOn ? 1.0 : 0.45;
+    audioEl.volume = speakerOn ? 1.0 : 0.35;
     audioEl
       .play()
       .then(() => {
@@ -185,6 +218,24 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       .catch(() => {
         setAudioBlocked(true);
       });
+  };
+
+  const attachRemoteMedia = (stream: MediaStream) => {
+    remoteStreamRef.current = stream;
+    const videoTracks = stream
+      .getVideoTracks()
+      .filter((t) => t.readyState === 'live');
+    setHasRemoteVideo(videoTracks.length > 0 && callType === 'video');
+    // Immediately attach audio tracks without waiting for next React render cycle
+    applyRemoteAudioStream(stream);
+    setRemoteStreamVersion((v) => v + 1);
+  };
+
+  const tryPlayRemoteAudio = () => {
+    unlockCallAudioPlayback();
+    const stream = remoteStreamRef.current;
+    if (!stream) return;
+    applyRemoteAudioStream(stream);
   };
 
   const finishAndClose = (finalLabel: string, delayMs = 800) => {
@@ -209,10 +260,28 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     return () => window.clearInterval(interval);
   }, [phase]);
 
-  // Speaker volume toggle
+  // Speaker / Earpiece toggle (adjusts volume + routes audio output via setSinkId when supported)
   useEffect(() => {
-    if (remoteAudioRef.current) {
-      remoteAudioRef.current.volume = speakerOn ? 1.0 : 0.45;
+    const audioEl = remoteAudioRef.current as
+      | (HTMLAudioElement & {setSinkId?: (id: string) => Promise<void>})
+      | null;
+    if (!audioEl) return;
+    audioEl.muted = false;
+    audioEl.volume = speakerOn ? 1.0 : 0.35;
+    if (typeof audioEl.setSinkId === 'function' && navigator.mediaDevices?.enumerateDevices) {
+      navigator.mediaDevices
+        .enumerateDevices()
+        .then((devices) => {
+          const outputs = devices.filter((d) => d.kind === 'audiooutput');
+          if (outputs.length === 0) return;
+          const target = speakerOn
+            ? outputs.find((d) => /speaker|default/i.test(d.label)) || outputs[0]
+            : outputs.find((d) => /earpiece|communications|receiver/i.test(d.label)) || outputs[0];
+          if (target?.deviceId) {
+            void audioEl.setSinkId?.(target.deviceId).catch(() => {});
+          }
+        })
+        .catch(() => {});
     }
   }, [speakerOn]);
 
@@ -221,11 +290,12 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     const videoEl = localVideoRef.current;
     const stream = localStreamRef.current;
     if (videoEl && stream && callType === 'video' && !cameraOff) {
-      if (videoEl.srcObject !== stream) {
-        videoEl.srcObject = stream;
+      const localVideoTracks = stream.getVideoTracks().filter((t) => t.readyState !== 'ended');
+      if (localVideoTracks.length > 0) {
+        videoEl.srcObject = new MediaStream(localVideoTracks);
+        videoEl.muted = true;
+        videoEl.play().catch(() => {});
       }
-      videoEl.muted = true;
-      videoEl.play().catch(() => {});
     }
   }, [localStreamVersion, phase, cameraOff, callType]);
 
@@ -234,37 +304,34 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     const stream = remoteStreamRef.current;
     if (!stream || phase === 'incoming' || phase === 'ended') return;
 
-    const audioEl = remoteAudioRef.current;
-    if (audioEl) {
-      if (audioEl.srcObject !== stream) {
-        audioEl.srcObject = stream;
-      }
-      audioEl.muted = false;
-      audioEl.volume = speakerOn ? 1.0 : 0.45;
-      audioEl
-        .play()
-        .then(() => setAudioBlocked(false))
-        .catch(() => setAudioBlocked(true));
-    }
+    applyRemoteAudioStream(stream);
 
     const videoEl = remoteVideoRef.current;
     if (videoEl && callType === 'video') {
-      if (videoEl.srcObject !== stream) {
-        videoEl.srcObject = stream;
+      const videoTracks = stream.getVideoTracks().filter((t) => t.readyState !== 'ended');
+      if (videoTracks.length > 0) {
+        videoEl.srcObject = new MediaStream(videoTracks);
+        // Keep <video> muted so autoplay is never blocked and voice plays cleanly via <audio> without echo
+        videoEl.muted = true;
+        videoEl.play().catch(() => {});
       }
-      // Keep <video> muted so autoplay is never blocked and voice plays cleanly via <audio> without echo
-      videoEl.muted = true;
-      videoEl.play().catch(() => {});
     }
   }, [remoteStreamVersion, phase, callType, speakerOn]);
 
-  // Initialize ringtone and clean up all media/PeerConnection on unmount
+  // Initialize ringtone + background notification alert and clean up all media/PeerConnection on unmount
   useEffect(() => {
     ringtoneRef.current = new CallRingtoneController();
+    let clearBgAlert: (() => void) | null = null;
     if (!isOutgoing && activeIncomingDoc) {
       ringtoneRef.current.start('incoming');
+      clearBgAlert = notifyIncomingCallInBackground(
+        `Incoming ${callType === 'video' ? 'Video' : 'Audio'} Call`,
+        `${peerName} is calling you...`,
+        peerAvatar,
+      );
     }
     return () => {
+      clearBgAlert?.();
       stopAllMedia();
     };
   }, []);
@@ -277,6 +344,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
     const startOutgoing = async () => {
       try {
+        unlockCallAudioPlayback();
         setPhase('requesting_media');
         setStatusNote(
           outgoingTarget.type === 'video'
@@ -369,13 +437,13 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         handlesRef.current = handles;
         setStatusNote('Ringing...');
 
-        // 45-second unanswered timeout -> Missed Call
+        // 30-second unanswered timeout -> Missed Call saved in chat
         noAnswerTimer = window.setTimeout(async () => {
           if (!closedRef.current && !wasAcceptedRef.current && handlesRef.current && currentUser.uid) {
             await endCallInFirestore(handlesRef.current.callDoc, currentUser.uid, 0, false, true, true);
             finishAndClose('No answer — Missed call', 1200);
           }
-        }, 45_000);
+        }, 30_000);
       } catch (err) {
         if (cancelled) return;
         ringtoneRef.current?.stop();
@@ -397,6 +465,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     const targetCall = activeIncomingDoc;
     if (!targetCall || !currentUser.uid || acceptingRef.current) return;
     acceptingRef.current = true;
+    // Synchronously unlock mobile audio playback inside the direct user tap before async WebRTC setup
+    unlockCallAudioPlayback();
     ringtoneRef.current?.stop();
     setErrorMessage(null);
 
@@ -516,6 +586,13 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     if (localStreamRef.current) {
       localStreamRef.current.getAudioTracks().forEach((t) => {
         t.enabled = !next;
+      });
+    }
+    if (handlesRef.current?.pc) {
+      handlesRef.current.pc.getSenders().forEach((sender) => {
+        if (sender.track && sender.track.kind === 'audio') {
+          sender.track.enabled = !next;
+        }
       });
     }
   };
@@ -761,7 +838,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
               {/* Speaker */}
               <button
                 type="button"
-                onClick={() => setSpeakerOn((v) => !v)}
+                onClick={() => {
+                  unlockCallAudioPlayback();
+                  setSpeakerOn((v) => !v);
+                }}
                 className="flex flex-col items-center gap-1.5 group cursor-pointer"
               >
                 <span

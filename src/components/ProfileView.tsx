@@ -7,8 +7,10 @@ import {
   Camera,
   Check,
   CheckCircle2,
+  Clock,
   Flag,
   Loader2,
+  Lock,
   Mail,
   MapPin,
   MessageSquare,
@@ -25,7 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import {PRESET_AVATARS, PRESET_COVERS} from '../lib/assets';
-import {auth, formatFirestoreErrorMessage} from '../lib/firebase';
+import {auth, formatFirestoreErrorMessage, getNameChangeLockStatus} from '../lib/firebase';
 import {
   compressImageForFirestore,
   deletePostPermanent,
@@ -120,6 +122,7 @@ export function ProfileView({
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [uploadingCover, setUploadingCover] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
+  const [savingNameOnly, setSavingNameOnly] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveConfirmation, setSaveConfirmation] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
@@ -187,6 +190,11 @@ export function ProfileView({
     );
   }, [pages, profile?.uid]);
 
+  const nameLock = useMemo(
+    () => getNameChangeLockStatus(profile?.last_name_change_at),
+    [profile?.last_name_change_at],
+  );
+
   useEffect(() => {
     setIsEditing(false);
     setActionSheetOpen(false);
@@ -250,6 +258,58 @@ export function ProfileView({
     }
   }
 
+  async function handleChangeNameOnly() {
+    setSaveError(null);
+    setSaveConfirmation(null);
+    const fbUser = auth.currentUser;
+    if (!fbUser) {
+      setSaveError('You are not signed in to Firebase. Please sign in again.');
+      return;
+    }
+    if (nameLock.isLocked) {
+      setSaveError(
+        `Tumi 60 din er age nam change korte parba na. Abar nam change korte parba: ${nameLock.unlockDateLabel} (Baki ache: ${nameLock.remainingDays} din)`,
+      );
+      return;
+    }
+    const nextName = editName.trim();
+    if (nextName.length < 2) {
+      setSaveError('Display name must be at least 2 characters.');
+      return;
+    }
+    if (nextName === currentUser.name.trim()) {
+      setSaveError('Enter a new name to change your current name.');
+      return;
+    }
+
+    setSavingNameOnly(true);
+    try {
+      const saved = await saveUserProfilePermanent(fbUser, {
+        name: nextName,
+        bio: currentUser.bio || '',
+        work: currentUser.work || '',
+        location: currentUser.location || '',
+        avatar_url: currentUser.avatar_url || '',
+        cover_url: currentUser.cover_url || '',
+        email: currentUser.email,
+        phone: currentUser.phone,
+        date_of_birth: currentUser.date_of_birth,
+      });
+      onUserUpdated(saved);
+      const nextLock = getNameChangeLockStatus(saved.last_name_change_at);
+      setSaveConfirmation(
+        nextLock.isLocked
+          ? `Name changed successfully! Next name change available on: ${nextLock.unlockDateLabel}`
+          : 'Name changed successfully!',
+      );
+      onPostMutated();
+    } catch (err) {
+      setSaveError(formatFirestoreErrorMessage(err));
+    } finally {
+      setSavingNameOnly(false);
+    }
+  }
+
   async function handleSaveProfile(e: FormEvent) {
     e.preventDefault();
     setSaveError(null);
@@ -262,9 +322,11 @@ export function ProfileView({
 
     setSavingProfile(true);
     try {
+      // Keep current name locked if within 60-day lock window so bio/photo/cover still save cleanly
+      const targetName = nameLock.isLocked ? currentUser.name : editName.trim();
       // Write to Cloud Firestore FIRST — NEVER fake saved if Firestore fails!
       const saved = await saveUserProfilePermanent(fbUser, {
-        name: editName.trim(),
+        name: targetName,
         bio: editBio.trim(),
         work: editWork.trim(),
         location: editLocation.trim(),
@@ -771,26 +833,83 @@ export function ProfileView({
               </div>
             )}
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div>
-                <label
-                  htmlFor="edit-name"
-                  className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
-                >
-                  Display Name
-                </label>
+            {/* Facebook-style Name Change (60-Day Server Lock) */}
+            <div className="p-4 rounded-2xl bg-white dark:bg-[#121316] border border-[#E4E6EB] dark:border-[#2E3035] space-y-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <Lock
+                    className={`w-4 h-4 ${
+                      nameLock.isLocked
+                        ? 'text-[#DC2626] dark:text-[#F87171]'
+                        : 'text-[#1877F2] dark:text-[#60A5FA]'
+                    }`}
+                  />
+                  <label
+                    htmlFor="edit-name"
+                    className="text-sm font-bold text-[#111827] dark:text-white"
+                  >
+                    Name Change
+                  </label>
+                </div>
+                {nameLock.lastChangedLabel && (
+                  <span className="text-xs font-medium text-[#65676B] dark:text-[#9CA3AF]">
+                    Last name change: {nameLock.lastChangedLabel}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2.5">
                 <input
                   id="edit-name"
                   type="text"
                   required
                   minLength={2}
                   maxLength={60}
-                  value={editName}
+                  disabled={nameLock.isLocked || savingNameOnly}
+                  value={nameLock.isLocked ? profile.name : editName}
                   onChange={(e) => setEditName(e.target.value)}
-                  className="w-full h-10 px-3.5 rounded-xl bg-white dark:bg-[#121316] border border-[#D1D5DB] dark:border-[#374151] text-sm text-[#111827] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
+                  className="flex-1 h-10 px-3.5 rounded-xl bg-white dark:bg-[#17191C] border border-[#D1D5DB] dark:border-[#374151] text-sm text-[#111827] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#1877F2] disabled:bg-[#F3F4F6] dark:disabled:bg-[#1F2228] disabled:text-[#6B7280] dark:disabled:text-[#9CA3AF] disabled:cursor-not-allowed"
                 />
+                <button
+                  type="button"
+                  disabled={
+                    nameLock.isLocked ||
+                    savingNameOnly ||
+                    editName.trim().length < 2 ||
+                    editName.trim() === profile.name.trim()
+                  }
+                  onClick={() => void handleChangeNameOnly()}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 h-10 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-xs font-semibold disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  {savingNameOnly && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{savingNameOnly ? 'Updating...' : 'Change Name'}</span>
+                </button>
               </div>
 
+              {nameLock.isLocked ? (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2.5 p-3 rounded-xl bg-[#FEF3C7] dark:bg-[#422006]/70 border border-[#F59E0B]/60 dark:border-[#B45309] text-[#92400E] dark:text-[#FDE68A] text-xs leading-relaxed"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#DC2626] dark:text-[#F87171]" />
+                  <div className="space-y-1">
+                    <p className="font-semibold text-[#B91C1C] dark:text-[#FCA5A5]">
+                      Tumi 60 din er age nam change korte parba na. Abar nam change korte parba:{' '}
+                      {nameLock.unlockDateLabel}
+                    </p>
+                    <p className="font-bold text-[#92400E] dark:text-[#FCD34D]">
+                      Baki ache: {nameLock.remainingDays} din
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-xs text-[#65676B] dark:text-[#9CA3AF]">
+                  Note: Nam change korle porer 60 din ar nam change korte parba na (Facebook rule).
+                </p>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
                 <label
                   htmlFor="edit-location"
@@ -808,24 +927,24 @@ export function ProfileView({
                   className="w-full h-10 px-3.5 rounded-xl bg-white dark:bg-[#121316] border border-[#D1D5DB] dark:border-[#374151] text-sm text-[#111827] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
                 />
               </div>
-            </div>
 
-            <div>
-              <label
-                htmlFor="edit-work"
-                className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
-              >
-                Work / Role
-              </label>
-              <input
-                id="edit-work"
-                type="text"
-                maxLength={100}
-                value={editWork}
-                onChange={(e) => setEditWork(e.target.value)}
-                placeholder="Product Designer at Studio"
-                className="w-full h-10 px-3.5 rounded-xl bg-white dark:bg-[#121316] border border-[#D1D5DB] dark:border-[#374151] text-sm text-[#111827] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
-              />
+              <div>
+                <label
+                  htmlFor="edit-work"
+                  className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
+                >
+                  Work / Role
+                </label>
+                <input
+                  id="edit-work"
+                  type="text"
+                  maxLength={100}
+                  value={editWork}
+                  onChange={(e) => setEditWork(e.target.value)}
+                  placeholder="Product Designer at Studio"
+                  className="w-full h-10 px-3.5 rounded-xl bg-white dark:bg-[#121316] border border-[#D1D5DB] dark:border-[#374151] text-sm text-[#111827] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
+                />
+              </div>
             </div>
 
             <div>
@@ -1037,6 +1156,14 @@ export function ProfileView({
                 })}
               </dd>
             </div>
+            {nameLock.lastChangedLabel && (
+              <div className="flex items-center gap-2.5">
+                <Clock className="w-4 h-4 shrink-0 text-[#64748B] dark:text-[#94A3B8]" />
+                <dd className="text-[#0F172A] dark:text-[#E2E8F0]">
+                  Last name change: {nameLock.lastChangedLabel}
+                </dd>
+              </div>
+            )}
           </dl>
 
           {isOwnProfile && !isEditing && (

@@ -14,7 +14,7 @@ import type {CallSessionDoc, CallType, UserProfile} from '../types';
 import {db, handleFirestoreError, OperationType} from './firebase';
 import {createNotificationPermanent, sendMessagePermanent} from './firestoreStore';
 
-const RTC_CONFIG: RTCConfiguration = {
+export const WEBRTC_RTC_CONFIG: RTCConfiguration = {
   iceServers: [
     {
       urls: [
@@ -23,17 +23,38 @@ const RTC_CONFIG: RTCConfiguration = {
         'stun:stun2.l.google.com:19302',
         'stun:stun3.l.google.com:19302',
         'stun:stun4.l.google.com:19302',
+        'stun:global.stun.twilio.com:3478',
       ],
     },
     {
       urls: [
-        'stun:stun.services.mozilla.com',
-        'stun:global.stun.twilio.com:3478',
+        'turn:openrelay.metered.ca:80',
+        'turn:openrelay.metered.ca:80?transport=tcp',
+        'turn:openrelay.metered.ca:443',
+        'turn:openrelay.metered.ca:443?transport=tcp',
+        'turns:openrelay.metered.ca:443?transport=tcp',
       ],
+      username: 'openrelayproject',
+      credential: 'openrelayproject',
+    },
+    {
+      urls: [
+        'turn:standard.relay.metered.ca:80',
+        'turn:standard.relay.metered.ca:80?transport=tcp',
+        'turn:standard.relay.metered.ca:443',
+        'turn:standard.relay.metered.ca:443?transport=tcp',
+        'turns:standard.relay.metered.ca:443?transport=tcp',
+      ],
+      username: 'e8dd65b92f6dde43c92b0731',
+      credential: 'tK3+84j3K1p4fW+P',
     },
   ],
   iceCandidatePoolSize: 10,
+  bundlePolicy: 'max-bundle',
+  rtcpMuxPolicy: 'require',
 };
+
+const RTC_CONFIG: RTCConfiguration = WEBRTC_RTC_CONFIG;
 
 function makeId(prefix: string): string {
   const rand =
@@ -67,18 +88,128 @@ export function formatCallLogMessage(
     const dur = formatCallDuration(Math.max(1, durationSec));
     return `${label} - ${dur} min`;
   }
-  if (status === 'declined') {
-    return `Declined ${label}`;
+  if (status === 'declined' || status === 'missed') {
+    return `Missed ${label}`;
   }
   return `Missed ${label}`;
 }
 
+let cachedRingtoneWavUrl: string | null = null;
+
 /**
- * Web Audio API Messenger-style ringtone + mobile vibration controller.
- * Works offline without external MP3 dependencies and cleans up safely.
+ * Generates a lightweight offline Messenger-style 3-chime WAV Blob URL once
+ * so HTMLAudioElement can loop incoming ringtone reliably even when tab is backgrounded.
+ */
+function getIncomingRingtoneWavUrl(): string | null {
+  if (cachedRingtoneWavUrl) return cachedRingtoneWavUrl;
+  try {
+    const sampleRate = 8000;
+    const durationSec = 2.0;
+    const numSamples = Math.floor(sampleRate * durationSec);
+    const buffer = new ArrayBuffer(44 + numSamples * 2);
+    const view = new DataView(buffer);
+
+    const writeStr = (offset: number, str: string) => {
+      for (let i = 0; i < str.length; i += 1) {
+        view.setUint8(offset + i, str.charCodeAt(i));
+      }
+    };
+
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + numSamples * 2, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, 'data');
+    view.setUint32(40, numSamples * 2, true);
+
+    const notes = [
+      {start: 0.0, end: 0.22, freq: 587.33},
+      {start: 0.24, end: 0.46, freq: 739.99},
+      {start: 0.48, end: 0.82, freq: 880.0},
+    ];
+
+    for (let i = 0; i < numSamples; i += 1) {
+      const t = i / sampleRate;
+      let sample = 0;
+      for (const n of notes) {
+        if (t >= n.start && t <= n.end) {
+          const localT = t - n.start;
+          const dur = n.end - n.start;
+          const env = Math.min(1, localT / 0.02) * Math.min(1, (dur - localT) / 0.04);
+          sample += Math.sin(2 * Math.PI * n.freq * t) * 0.28 * env;
+        }
+      }
+      view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, sample)) * 32767, true);
+    }
+
+    const blob = new Blob([buffer], {type: 'audio/wav'});
+    cachedRingtoneWavUrl = URL.createObjectURL(blob);
+    return cachedRingtoneWavUrl;
+  } catch {
+    return null;
+  }
+}
+
+export function requestCallNotificationPermission(): void {
+  if (typeof window === 'undefined' || !('Notification' in window)) return;
+  if (Notification.permission === 'default') {
+    void Notification.requestPermission().catch(() => {});
+  }
+}
+
+export function notifyIncomingCallInBackground(
+  title: string,
+  body: string,
+  icon?: string,
+): (() => void) {
+  if (typeof window === 'undefined') return () => {};
+  const originalTitle = document.title;
+  document.title = `📞 ${title}`;
+
+  let notif: Notification | null = null;
+  if ('Notification' in window && Notification.permission === 'granted' && document.hidden) {
+    try {
+      notif = new Notification(title, {
+        body,
+        icon: icon && icon.startsWith('http') ? icon : undefined,
+        requireInteraction: true,
+        tag: 'verve-incoming-call',
+      });
+      notif.onclick = () => {
+        window.focus();
+        notif?.close();
+      };
+    } catch {
+      notif = null;
+    }
+  }
+
+  return () => {
+    if (document.title.startsWith('📞 ')) {
+      document.title = originalTitle;
+    }
+    try {
+      notif?.close();
+    } catch {
+      // Ignore
+    }
+  };
+}
+
+/**
+ * Web Audio API + looping HTMLAudioElement Messenger-style ringtone + mobile vibration controller.
+ * Keeps ringing cleanly even when the browser tab goes to the background.
  */
 export class CallRingtoneController {
   private ctx: AudioContext | null = null;
+  private bgAudio: HTMLAudioElement | null = null;
   private timer: number | null = null;
   private mode: 'incoming' | 'outgoing' | null = null;
 
@@ -86,8 +217,35 @@ export class CallRingtoneController {
     this.stop();
     this.mode = mode;
 
+    // Looping HTMLAudioElement plays reliably in background tabs on mobile & desktop
+    if (mode === 'incoming') {
+      const wavUrl = getIncomingRingtoneWavUrl();
+      if (wavUrl) {
+        try {
+          const el = new Audio(wavUrl);
+          el.loop = true;
+          el.volume = 0.85;
+          this.bgAudio = el;
+          void el.play().catch(() => {
+            // Will play via Web Audio / on next gesture if autoplay is restricted
+          });
+        } catch {
+          this.bgAudio = null;
+        }
+      }
+    }
+
     const playTone = () => {
       try {
+        if (mode === 'incoming' && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          navigator.vibrate([320, 160, 320]);
+        }
+
+        // If looping HTMLAudioElement is already audibly playing, skip duplicate Web Audio chime
+        if (mode === 'incoming' && this.bgAudio && !this.bgAudio.paused) {
+          return;
+        }
+
         const AudioCtx =
           window.AudioContext ||
           (window as unknown as {webkitAudioContext?: typeof AudioContext}).webkitAudioContext;
@@ -117,9 +275,6 @@ export class CallRingtoneController {
             osc.start(now + idx * 0.14);
             osc.stop(now + idx * 0.14 + 0.3);
           });
-          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-            navigator.vibrate([320, 160, 320]);
-          }
         } else {
           // Soft outgoing ringback tone
           const osc1 = this.ctx.createOscillator();
@@ -154,6 +309,15 @@ export class CallRingtoneController {
     if (this.timer !== null) {
       window.clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.bgAudio) {
+      try {
+        this.bgAudio.pause();
+        this.bgAudio.currentTime = 0;
+      } catch {
+        // Ignore
+      }
+      this.bgAudio = null;
     }
     if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
       try {
@@ -372,6 +536,13 @@ function wireRemoteTrackHandling(
   remoteStream: MediaStream,
   callbacks: CallLifecycleCallbacks,
 ) {
+  const emitFreshSnapshot = () => {
+    const liveTracks = remoteStream.getTracks().filter((t) => t.readyState !== 'ended');
+    // Always construct a fresh MediaStream wrapper so React & HTMLMediaElement re-bind cleanly
+    // whenever the second track (audio or video) arrives or unmutes on mobile Chrome / iOS Safari.
+    callbacks.onRemoteStream(new MediaStream(liveTracks));
+  };
+
   pc.ontrack = (event) => {
     const incomingTracks: MediaStreamTrack[] = [];
     if (event.streams && event.streams[0]) {
@@ -382,18 +553,19 @@ function wireRemoteTrackHandling(
     }
 
     incomingTracks.forEach((track) => {
+      track.enabled = true;
       if (!remoteStream.getTracks().some((existing) => existing.id === track.id)) {
         remoteStream.addTrack(track);
       }
       track.onunmute = () => {
-        callbacks.onRemoteStream(remoteStream);
+        emitFreshSnapshot();
       };
       track.onended = () => {
-        callbacks.onRemoteStream(remoteStream);
+        emitFreshSnapshot();
       };
     });
 
-    callbacks.onRemoteStream(remoteStream);
+    emitFreshSnapshot();
   };
 }
 
@@ -793,10 +965,10 @@ export async function declineIncomingCallDoc(
   await sendMessagePermanent(
     myUid,
     peerUid,
-    formatCallLogMessage(callDoc.type, 'declined', 0),
+    formatCallLogMessage(callDoc.type, 'missed', 0),
     {
       callType: callDoc.type,
-      callStatus: 'declined',
+      callStatus: 'missed',
       callDurationSec: 0,
     },
   ).catch(() => {});
@@ -845,7 +1017,8 @@ export async function endCallInFirestore(
 
 /**
  * Real-time Firestore listener for incoming calls ringing for `myUid`.
- * Automatically ignores calls older than 90 seconds so stale docs never ghost-ring.
+ * Uses a single-field `array-contains` query (no composite index required!) and filters
+ * `status === 'ringing'` + freshness in JavaScript so incoming calls always trigger immediately.
  */
 export function subscribeIncomingCalls(
   myUid: string,
@@ -854,7 +1027,6 @@ export function subscribeIncomingCalls(
   const q = query(
     collection(db, 'calls'),
     where('participantUids', 'array-contains', myUid),
-    where('status', '==', 'ringing'),
   );
 
   return onSnapshot(
@@ -862,12 +1034,18 @@ export function subscribeIncomingCalls(
     (snap) => {
       const nowMs = Date.now();
       const freshIncoming = snap.docs
-        .map((d) => {
+        .map((d): {tsMs: number; call: CallSessionDoc} | null => {
           const data = d.data();
-          const tsMs =
-            data.timestamp && typeof data.timestamp.toDate === 'function'
-              ? data.timestamp.toDate().getTime()
-              : nowMs;
+          if (String(data.status || '') !== 'ringing') return null;
+          if (String(data.receiverId || '') !== myUid) return null;
+
+          const hasServerTs = Boolean(
+            data.timestamp && typeof data.timestamp.toDate === 'function',
+          );
+          const tsMs = hasServerTs ? data.timestamp.toDate().getTime() : nowMs;
+          // Ignore stale ringing docs older than 2 minutes (tolerates minor device clock skew)
+          if (hasServerTs && nowMs - tsMs > 120_000) return null;
+
           return {
             tsMs,
             call: {
@@ -886,17 +1064,17 @@ export function subscribeIncomingCalls(
                 string,
               ],
               type: (data.type === 'video' ? 'video' : 'audio') as CallType,
-              status: 'ringing' as const,
+              status: 'ringing',
               offerSdp: String(data.offerSdp || ''),
-              offerType: 'offer' as const,
+              offerType: 'offer',
               answerSdp: String(data.answerSdp || ''),
               answerType: (data.answerType === 'answer' ? 'answer' : '') as '' | 'answer',
               durationSec: typeof data.durationSec === 'number' ? data.durationSec : 0,
               timestampIso: new Date(tsMs).toISOString(),
-            } satisfies CallSessionDoc,
+            },
           };
         })
-        .filter((item) => item.call.receiverId === myUid && nowMs - item.tsMs < 90_000)
+        .filter((item): item is {tsMs: number; call: CallSessionDoc} => item !== null)
         .sort((a, b) => b.tsMs - a.tsMs);
 
       onIncomingCall(freshIncoming[0]?.call || null);

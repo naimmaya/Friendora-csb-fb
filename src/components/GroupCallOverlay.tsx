@@ -15,8 +15,10 @@ import {
 import {
   CallRingtoneController,
   formatCallDuration,
+  notifyIncomingCallInBackground,
   requestCallMedia,
   switchCameraTrack,
+  WEBRTC_RTC_CONFIG,
 } from '../lib/callService';
 import {
   joinGroupCallPermanent,
@@ -33,26 +35,7 @@ import {
 import type {GroupCallDoc, UserProfile} from '../types';
 import {Avatar} from './MediaImage';
 
-const GROUP_RTC_CONFIG: RTCConfiguration = {
-  iceServers: [
-    {
-      urls: [
-        'stun:stun.l.google.com:19302',
-        'stun:stun1.l.google.com:19302',
-        'stun:stun2.l.google.com:19302',
-        'stun:stun3.l.google.com:19302',
-        'stun:stun4.l.google.com:19302',
-      ],
-    },
-    {
-      urls: [
-        'stun:stun.services.mozilla.com',
-        'stun:global.stun.twilio.com:3478',
-      ],
-    },
-  ],
-  iceCandidatePoolSize: 10,
-};
+const GROUP_RTC_CONFIG: RTCConfiguration = WEBRTC_RTC_CONFIG;
 
 interface GroupCallOverlayProps {
   call: GroupCallDoc;
@@ -173,27 +156,49 @@ function ParticipantTile({
         stream.getVideoTracks().some((t) => t.enabled && t.readyState === 'live'),
     );
 
-  // Always keep remote <audio> playing reliably (separate from <video> to avoid autoplay blocks & echo)
+  // Always keep remote <audio> playing reliably via dedicated audio-only MediaStream (prevents echo & mobile autoplay blocks)
   useEffect(() => {
-    const audioEl = audioRef.current;
+    const audioEl = audioRef.current as
+      | (HTMLAudioElement & {setSinkId?: (id: string) => Promise<void>})
+      | null;
     if (!audioEl || isLocal || !stream) return;
-    if (audioEl.srcObject !== stream) {
-      audioEl.srcObject = stream;
-    }
-    audioEl.muted = !speakerOn;
-    audioEl.volume = speakerOn ? 1.0 : 0;
+    const audioTracks = stream.getAudioTracks().filter((t) => t.readyState !== 'ended');
+    if (audioTracks.length === 0) return;
+
+    audioTracks.forEach((t) => {
+      t.enabled = true;
+    });
+    audioEl.srcObject = new MediaStream(audioTracks);
+    audioEl.muted = false;
+    audioEl.volume = speakerOn ? 1.0 : 0.35;
     audioEl.play().catch(() => {
       onAudioBlocked?.();
     });
+
+    if (typeof audioEl.setSinkId === 'function' && navigator.mediaDevices?.enumerateDevices) {
+      navigator.mediaDevices
+        .enumerateDevices()
+        .then((devices) => {
+          const outputs = devices.filter((d) => d.kind === 'audiooutput');
+          if (outputs.length === 0) return;
+          const target = speakerOn
+            ? outputs.find((d) => /speaker|default/i.test(d.label)) || outputs[0]
+            : outputs.find((d) => /earpiece|communications|receiver/i.test(d.label)) || outputs[0];
+          if (target?.deviceId) {
+            void audioEl.setSinkId?.(target.deviceId).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }
   }, [stream, streamVersion, isLocal, speakerOn, audioUnlockSignal, onAudioBlocked]);
 
-  // Always bind <video> element whenever mounted or stream/camera updates
+  // Always bind dedicated video-only stream to <video> whenever mounted or camera updates
   useEffect(() => {
     const videoEl = videoRef.current;
     if (!videoEl || !stream || !hasLiveVideoTrack) return;
-    if (videoEl.srcObject !== stream) {
-      videoEl.srcObject = stream;
-    }
+    const videoTracks = stream.getVideoTracks().filter((t) => t.readyState !== 'ended');
+    if (videoTracks.length === 0) return;
+    videoEl.srcObject = new MediaStream(videoTracks);
     // Keep <video> muted so every browser autoplays video immediately while <audio> plays voice cleanly
     videoEl.muted = true;
     videoEl.play().catch(() => {});
@@ -539,7 +544,9 @@ export function GroupCallOverlay({
     }
 
     const notifyRemoteUpdate = () => {
-      setRemoteStreams((prev) => ({...prev, [peerUid]: peerRemoteStream}));
+      const liveTracks = peerRemoteStream.getTracks().filter((t) => t.readyState !== 'ended');
+      const snapshot = new MediaStream(liveTracks);
+      setRemoteStreams((prev) => ({...prev, [peerUid]: snapshot}));
       setRemoteStreamVersions((prev) => ({...prev, [peerUid]: (prev[peerUid] || 0) + 1}));
     };
 
@@ -553,6 +560,7 @@ export function GroupCallOverlay({
       }
 
       incomingTracks.forEach((track) => {
+        track.enabled = true;
         if (!peerRemoteStream.getTracks().some((t) => t.id === track.id)) {
           peerRemoteStream.addTrack(track);
         }
@@ -619,12 +627,18 @@ export function GroupCallOverlay({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [call.id]);
 
-  // Ringtone for incoming call or outgoing ring while waiting for others to join
+  // Ringtone + background notification for incoming call or outgoing ring while waiting for others to join
   useEffect(() => {
     const ringtone = new CallRingtoneController();
     ringtoneRef.current = ringtone;
+    let clearBgAlert: (() => void) | null = null;
     if (mode === 'incoming') {
       ringtone.start('incoming');
+      clearBgAlert = notifyIncomingCallInBackground(
+        `Group ${isVideo ? 'Video' : 'Audio'} Call`,
+        `${liveCall.groupName} · Started by ${liveCall.hostName}`,
+        liveCall.groupPhoto,
+      );
     } else if (
       (liveCall.status === 'ringing' || liveCall.status === 'ongoing') &&
       activeJoinedUids.length <= 1
@@ -632,9 +646,10 @@ export function GroupCallOverlay({
       ringtone.start('outgoing');
     }
     return () => {
+      clearBgAlert?.();
       ringtone.stop();
     };
-  }, [mode, liveCall.status, activeJoinedUids.length]);
+  }, [mode, liveCall.status, liveCall.groupName, liveCall.hostName, liveCall.groupPhoto, isVideo, activeJoinedUids.length]);
 
   // Live duration timer while active
   useEffect(() => {
@@ -903,7 +918,28 @@ export function GroupCallOverlay({
           <div className="flex flex-col items-center gap-2">
             <button
               type="button"
-              onClick={() => onAcceptIncoming(liveCall)}
+              onClick={() => {
+                // Unlock mobile Web Audio inside the direct user tap before joining WebRTC mesh
+                try {
+                  const AudioCtx =
+                    window.AudioContext ||
+                    (window as unknown as {webkitAudioContext?: typeof AudioContext}).webkitAudioContext;
+                  if (AudioCtx) {
+                    const ctx = new AudioCtx();
+                    void ctx.resume().catch(() => {});
+                    const buf = ctx.createBuffer(1, 1, 22050);
+                    const src = ctx.createBufferSource();
+                    src.buffer = buf;
+                    src.connect(ctx.destination);
+                    src.start(0);
+                    window.setTimeout(() => void ctx.close().catch(() => {}), 250);
+                  }
+                } catch {
+                  // Ignore
+                }
+                setAudioUnlockSignal((n) => n + 1);
+                onAcceptIncoming(liveCall);
+              }}
               aria-label="Accept group call"
               className="w-16 h-16 rounded-full bg-[#22C55E] hover:bg-[#16A34A] text-white flex items-center justify-center shadow-lg shadow-green-600/35 animate-pulse active:scale-95 transition-transform cursor-pointer"
             >
