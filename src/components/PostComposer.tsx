@@ -3,11 +3,14 @@ import type {ChangeEvent, FormEvent} from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Globe,
   ImagePlus,
   Loader2,
+  Lock,
   Play,
   RotateCcw,
   Send,
+  Users,
   Video,
   X,
 } from 'lucide-react';
@@ -22,12 +25,13 @@ import {
   uploadAttachmentReal,
   uploadPostVideoPermanent,
 } from '../lib/mediaUpload';
-import type {PostItem, SocialPageDoc, UserProfile} from '../types';
+import type {PostItem, PostPrivacyLevel, SocialPageDoc, UserProfile} from '../types';
 import {Avatar} from './MediaImage';
 
 interface PostComposerProps {
   currentUser: UserProfile;
   postingAsPage?: SocialPageDoc | null;
+  defaultPostPrivacy?: PostPrivacyLevel;
   onPostCreated: (post: PostItem) => void;
   onOpenProfile: (userId: number) => void;
 }
@@ -57,10 +61,12 @@ function isImageFile(file: File): boolean {
 export function PostComposer({
   currentUser,
   postingAsPage = null,
+  defaultPostPrivacy = 'public',
   onPostCreated,
   onOpenProfile,
 }: PostComposerProps) {
   const [content, setContent] = useState('');
+  const [postPrivacy, setPostPrivacy] = useState<PostPrivacyLevel>(defaultPostPrivacy);
   const [pendingMedia, setPendingMedia] = useState<PendingPostMedia | null>(null);
   const [preparingMedia, setPreparingMedia] = useState(false);
   const [videoPlayingPreview, setVideoPlayingPreview] = useState(false);
@@ -74,6 +80,10 @@ export function PostComposer({
   const combinedInputRef = useRef<HTMLInputElement>(null);
   const videoPreviewRef = useRef<HTMLVideoElement>(null);
   const activeUploadSessionRef = useRef(0);
+
+  useEffect(() => {
+    setPostPrivacy(defaultPostPrivacy);
+  }, [defaultPostPrivacy]);
 
   const firstName = currentUser.name.split(' ')[0] || 'there';
   const composerAvatar = postingAsPage ? postingAsPage.pagePhoto : currentUser.avatar_url;
@@ -317,6 +327,7 @@ export function PostComposer({
         videoThumbnail: uploadedVideoThumbnail,
         duration: videoDurationSec,
         mediaType,
+        postPrivacy: postingAsPage ? 'public' : postPrivacy,
         page: postingAsPage,
       });
 
@@ -572,6 +583,35 @@ export function PostComposer({
                 </span>
                 <span>Photo/Video</span>
               </button>
+
+              {!postingAsPage && (
+                <div className="inline-flex items-center gap-1.5 px-2.5 h-9 rounded-xl bg-[#F4F6F9] dark:bg-[#0E1014] border border-[#E5E8EE] dark:border-[#252A34] text-xs font-medium text-[#334155] dark:text-[#CBD5E1]">
+                  {postPrivacy === 'only_me' ? (
+                    <Lock className="w-3.5 h-3.5 text-[#64748B]" />
+                  ) : postPrivacy === 'friends' ? (
+                    <Users className="w-3.5 h-3.5 text-[#1877F2]" />
+                  ) : (
+                    <Globe className="w-3.5 h-3.5 text-[#16A34A]" />
+                  )}
+                  <select
+                    aria-label="Post audience"
+                    disabled={submitting}
+                    value={postPrivacy}
+                    onChange={(e) => setPostPrivacy(e.target.value as PostPrivacyLevel)}
+                    className="bg-transparent text-xs font-semibold text-[#0F172A] dark:text-white focus:outline-none cursor-pointer"
+                  >
+                    <option value="public" className="bg-white dark:bg-[#16191F]">
+                      Public
+                    </option>
+                    <option value="friends" className="bg-white dark:bg-[#16191F]">
+                      Friends
+                    </option>
+                    <option value="only_me" className="bg-white dark:bg-[#16191F]">
+                      Only Me
+                    </option>
+                  </select>
+                </div>
+              )}
             </div>
 
             <div className="flex items-center gap-3 ml-auto">

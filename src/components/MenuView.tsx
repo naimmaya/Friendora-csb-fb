@@ -852,48 +852,32 @@ export function MenuView({
           <div className="space-y-2">
             <button
               type="button"
-              onClick={() => onOpenSettingsSection('overview')}
+              onClick={() => onOpenSettingsSection('account')}
               className="w-full bg-white dark:bg-[#16191F] border border-[#E5E8EE] dark:border-[#252A34] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:border-[#CBD5E1] dark:hover:border-[#374151] hover:bg-[#F8FAFC] dark:hover:bg-[#1B1F27] rounded-2xl px-4 py-3.5 flex items-center gap-3 text-left transition-all cursor-pointer"
             >
-              <Settings className="w-5 h-5 text-[#475569] dark:text-[#94A3B8] shrink-0" />
+              <Settings className="w-5 h-5 text-[#1877F2] dark:text-[#60A5FA] shrink-0" />
               <div>
                 <p className="font-display font-semibold text-sm text-[#0F172A] dark:text-white">
-                  Settings
+                  Account &amp; Profile Settings
                 </p>
                 <p className="text-xs text-[#64748B] dark:text-[#94A3B8]">
-                  Accounts Centre, personal details, password, and privacy
+                  Edit profile, username, photo, bio, email, and phone
                 </p>
               </div>
             </button>
 
             <button
               type="button"
-              onClick={() => onOpenSettingsSection('personal-details')}
+              onClick={() => onOpenSettingsSection('security')}
               className="w-full bg-white dark:bg-[#16191F] border border-[#E5E8EE] dark:border-[#252A34] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:border-[#CBD5E1] dark:hover:border-[#374151] hover:bg-[#F8FAFC] dark:hover:bg-[#1B1F27] rounded-2xl px-4 py-3.5 flex items-center gap-3 text-left transition-all cursor-pointer"
             >
-              <Users className="w-5 h-5 text-[#1877F2] dark:text-[#60A5FA] shrink-0" />
+              <Lock className="w-5 h-5 text-[#059669] dark:text-[#34D399] shrink-0" />
               <div>
                 <p className="font-display font-semibold text-sm text-[#0F172A] dark:text-white">
-                  Personal details
+                  Security &amp; Login Activity
                 </p>
                 <p className="text-xs text-[#64748B] dark:text-[#94A3B8]">
-                  Connected profiles, Pages, contact info, and date of birth
-                </p>
-              </div>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onOpenSettingsSection('password-security')}
-              className="w-full bg-white dark:bg-[#16191F] border border-[#E5E8EE] dark:border-[#252A34] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:border-[#CBD5E1] dark:hover:border-[#374151] hover:bg-[#F8FAFC] dark:hover:bg-[#1B1F27] rounded-2xl px-4 py-3.5 flex items-center gap-3 text-left transition-all cursor-pointer"
-            >
-              <Lock className="w-5 h-5 text-[#475569] dark:text-[#94A3B8] shrink-0" />
-              <div>
-                <p className="font-display font-semibold text-sm text-[#0F172A] dark:text-white">
-                  Password and security
-                </p>
-                <p className="text-xs text-[#64748B] dark:text-[#94A3B8]">
-                  Change password, 2FA, passkeys, active logins, and alerts
+                  Change password and manage active devices
                 </p>
               </div>
             </button>
@@ -903,13 +887,29 @@ export function MenuView({
               onClick={() => onOpenSettingsSection('privacy')}
               className="w-full bg-white dark:bg-[#16191F] border border-[#E5E8EE] dark:border-[#252A34] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:border-[#CBD5E1] dark:hover:border-[#374151] hover:bg-[#F8FAFC] dark:hover:bg-[#1B1F27] rounded-2xl px-4 py-3.5 flex items-center gap-3 text-left transition-all cursor-pointer"
             >
-              <ShieldCheck className="w-5 h-5 text-[#1877F2] dark:text-[#60A5FA] shrink-0" />
+              <ShieldCheck className="w-5 h-5 text-[#7C3AED] dark:text-[#A78BFA] shrink-0" />
               <div>
                 <p className="font-display font-semibold text-sm text-[#0F172A] dark:text-white">
-                  Privacy Checkup
+                  Privacy Controls
                 </p>
                 <p className="text-xs text-[#64748B] dark:text-[#94A3B8]">
-                  Control who sees your profile, posts, and active status
+                  Profile, post audience, messages, calls, and blocked people
+                </p>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onOpenSettingsSection('notifications')}
+              className="w-full bg-white dark:bg-[#16191F] border border-[#E5E8EE] dark:border-[#252A34] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:border-[#CBD5E1] dark:hover:border-[#374151] hover:bg-[#F8FAFC] dark:hover:bg-[#1B1F27] rounded-2xl px-4 py-3.5 flex items-center gap-3 text-left transition-all cursor-pointer"
+            >
+              <Clock className="w-5 h-5 text-[#EA580C] dark:text-[#FB923C] shrink-0" />
+              <div>
+                <p className="font-display font-semibold text-sm text-[#0F172A] dark:text-white">
+                  Notifications
+                </p>
+                <p className="text-xs text-[#64748B] dark:text-[#94A3B8]">
+                  Toggle likes, comments, follows, messages, and call alerts
                 </p>
               </div>
             </button>
@@ -941,32 +941,32 @@ export function MenuView({
 
             <button
               type="button"
-              onClick={() => onNavigate('activity')}
+              onClick={() => onOpenSettingsSection('appearance')}
               className="w-full bg-white dark:bg-[#16191F] border border-[#E5E8EE] dark:border-[#252A34] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:border-[#CBD5E1] dark:hover:border-[#374151] hover:bg-[#F8FAFC] dark:hover:bg-[#1B1F27] rounded-2xl px-4 py-3.5 flex items-center gap-3 text-left transition-all cursor-pointer"
             >
-              <Clock className="w-5 h-5 text-[#475569] dark:text-[#94A3B8] shrink-0" />
+              <Globe className="w-5 h-5 text-[#0891B2] dark:text-[#22D3EE] shrink-0" />
               <div>
                 <p className="font-display font-semibold text-sm text-[#0F172A] dark:text-white">
-                  Activity Log
+                  Appearance &amp; Language (বাংলা / English)
                 </p>
                 <p className="text-xs text-[#64748B] dark:text-[#94A3B8]">
-                  Review your recent posts, likes, and comments
+                  Theme mode and Bangla / English interface language
                 </p>
               </div>
             </button>
 
             <button
               type="button"
-              onClick={() => onOpenSettingsSection('appearance')}
+              onClick={() => onOpenSettingsSection('support')}
               className="w-full bg-white dark:bg-[#16191F] border border-[#E5E8EE] dark:border-[#252A34] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:border-[#CBD5E1] dark:hover:border-[#374151] hover:bg-[#F8FAFC] dark:hover:bg-[#1B1F27] rounded-2xl px-4 py-3.5 flex items-center gap-3 text-left transition-all cursor-pointer"
             >
-              <Globe className="w-5 h-5 text-[#475569] dark:text-[#94A3B8] shrink-0" />
+              <Mail className="w-5 h-5 text-[#DC2626] dark:text-[#F87171] shrink-0" />
               <div>
                 <p className="font-display font-semibold text-sm text-[#0F172A] dark:text-white">
-                  Language &amp; Display
+                  Support, Help Center &amp; Delete Account
                 </p>
                 <p className="text-xs text-[#64748B] dark:text-[#94A3B8]">
-                  Choose preferred language and display settings
+                  FAQs, report a problem, log out, or permanently delete account
                 </p>
               </div>
             </button>

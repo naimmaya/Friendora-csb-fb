@@ -51,12 +51,17 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'uid',
           'name',
+          'username',
           'bio',
           'location',
           'work',
           'avatarUrl',
           'coverUrl',
           'visibility',
+          'profilePrivacy',
+          'postPrivacy',
+          'messagePrivacy',
+          'callPrivacy',
           'status',
           'isSuspended',
           'reportCount',
@@ -71,6 +76,7 @@ service cloud.firestore {
         && data.name is string
         && data.name.size() >= 2
         && data.name.size() <= 60
+        && (!('username' in data) || (data.username is string && data.username.size() <= 32 && data.username.matches('^[a-z0-9._]*$')))
         && data.bio is string
         && data.bio.size() <= 320
         && data.location is string
@@ -83,6 +89,10 @@ service cloud.firestore {
         && data.coverUrl.size() <= 450000
         && data.visibility is string
         && data.visibility == 'public'
+        && (!('profilePrivacy' in data) || (data.profilePrivacy is string && data.profilePrivacy in ['public', 'friends', 'private']))
+        && (!('postPrivacy' in data) || (data.postPrivacy is string && data.postPrivacy in ['public', 'friends', 'only_me']))
+        && (!('messagePrivacy' in data) || (data.messagePrivacy is string && data.messagePrivacy in ['everyone', 'friends', 'nobody']))
+        && (!('callPrivacy' in data) || (data.callPrivacy is string && data.callPrivacy in ['everyone', 'friends', 'nobody']))
         && (!('status' in data) || (data.status is string && data.status in ['active', 'suspended']))
         && (!('isSuspended' in data) || data.isSuspended is bool)
         && (!('reportCount' in data) || (data.reportCount is number && data.reportCount >= 0 && data.reportCount <= 1000))
@@ -97,6 +107,159 @@ service cloud.firestore {
         && (!('lastNameChangeAt' in data) || data.lastNameChangeAt is timestamp)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidUserSettings(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'profilePrivacy',
+          'postPrivacy',
+          'messagePrivacy',
+          'callPrivacy',
+          'showOnlineStatus',
+          'notifyLike',
+          'notifyComment',
+          'notifyFollow',
+          'notifyMessage',
+          'notifyCall',
+          'theme',
+          'language',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'profilePrivacy',
+          'postPrivacy',
+          'messagePrivacy',
+          'callPrivacy',
+          'showOnlineStatus',
+          'notifyLike',
+          'notifyComment',
+          'notifyFollow',
+          'notifyMessage',
+          'notifyCall',
+          'theme',
+          'language',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.profilePrivacy is string
+        && data.profilePrivacy in ['public', 'friends', 'private']
+        && data.postPrivacy is string
+        && data.postPrivacy in ['public', 'friends', 'only_me']
+        && data.messagePrivacy is string
+        && data.messagePrivacy in ['everyone', 'friends', 'nobody']
+        && data.callPrivacy is string
+        && data.callPrivacy in ['everyone', 'friends', 'nobody']
+        && data.showOnlineStatus is bool
+        && data.notifyLike is bool
+        && data.notifyComment is bool
+        && data.notifyFollow is bool
+        && data.notifyMessage is bool
+        && data.notifyCall is bool
+        && data.theme is string
+        && data.theme in ['light', 'dark']
+        && data.language is string
+        && data.language in ['en', 'bn']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLoginSession(data, userId, sessionId) {
+      return data.keys().hasAll([
+          'id',
+          'uid',
+          'deviceName',
+          'browser',
+          'os',
+          'authMethod',
+          'status',
+          'createdAt',
+          'lastActiveAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'uid',
+          'deviceName',
+          'browser',
+          'os',
+          'authMethod',
+          'status',
+          'createdAt',
+          'lastActiveAt'
+        ])
+        && data.id is string
+        && isValidId(data.id)
+        && data.id == sessionId
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.deviceName is string
+        && data.deviceName.size() >= 1
+        && data.deviceName.size() <= 120
+        && data.browser is string
+        && data.browser.size() <= 64
+        && data.os is string
+        && data.os.size() <= 64
+        && data.authMethod is string
+        && data.authMethod in ['google', 'email_otp', 'phone_otp', 'password']
+        && data.status is string
+        && data.status in ['active', 'logged_out']
+        && data.createdAt is timestamp
+        && data.lastActiveAt is timestamp;
+    }
+
+    function isValidSupportReport(data, reportId) {
+      return data.keys().hasAll([
+          'id',
+          'reporterUid',
+          'reporterName',
+          'reporterEmail',
+          'category',
+          'subject',
+          'description',
+          'status',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'reporterUid',
+          'reporterName',
+          'reporterEmail',
+          'category',
+          'subject',
+          'description',
+          'status',
+          'createdAt'
+        ])
+        && data.id is string
+        && isValidId(data.id)
+        && data.id == reportId
+        && data.reporterUid is string
+        && isValidId(data.reporterUid)
+        && data.reporterUid == request.auth.uid
+        && data.reporterName is string
+        && data.reporterName.size() >= 1
+        && data.reporterName.size() <= 60
+        && data.reporterEmail is string
+        && data.reporterEmail.size() <= 120
+        && data.category is string
+        && data.category in ['bug', 'account', 'privacy', 'chat_calls', 'performance', 'other']
+        && data.subject is string
+        && data.subject.size() >= 2
+        && data.subject.size() <= 120
+        && data.description is string
+        && data.description.size() >= 5
+        && data.description.size() <= 1500
+        && data.status is string
+        && data.status == 'open'
+        && data.createdAt is timestamp;
     }
 
     function isValidPrivateAccount(data, userId) {
@@ -224,6 +387,7 @@ service cloud.firestore {
           'pageName',
           'pageAvatar',
           'pageCategory',
+          'postPrivacy',
           'visibility',
           'createdAt',
           'updatedAt'
@@ -256,8 +420,9 @@ service cloud.firestore {
         && (!('pageName' in data) || (data.pageName is string && data.pageName.size() <= 80))
         && (!('pageAvatar' in data) || (data.pageAvatar is string && data.pageAvatar.size() <= 450000))
         && (!('pageCategory' in data) || (data.pageCategory is string && data.pageCategory.size() <= 40))
+        && (!('postPrivacy' in data) || (data.postPrivacy is string && data.postPrivacy in ['public', 'friends', 'only_me']))
         && data.visibility is string
-        && data.visibility == 'public'
+        && data.visibility in ['public', 'only_me']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -1402,6 +1567,7 @@ service cloud.firestore {
             && (!('status' in existing()) || existing().status != 'suspended')
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'name',
+              'username',
               'lastNameChangeAt',
               'bio',
               'location',
@@ -1409,6 +1575,10 @@ service cloud.firestore {
               'avatarUrl',
               'coverUrl',
               'visibility',
+              'profilePrivacy',
+              'postPrivacy',
+              'messagePrivacy',
+              'callPrivacy',
               'updatedAt'
             ])
             && (
@@ -1466,13 +1636,15 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if false;
+      allow delete: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId);
 
       match /private/{docId} {
         allow get: if isVerifiedUser()
           && isValidId(userId)
           && isValidId(docId)
-          && docId == 'info'
+          && docId in ['info', 'settings']
           && isOwner(userId);
 
         allow list: if false;
@@ -1480,33 +1652,119 @@ service cloud.firestore {
         allow create: if isVerifiedUser()
           && isValidId(userId)
           && isValidId(docId)
-          && docId == 'info'
           && isOwner(userId)
-          && isValidPrivateAccount(incoming(), userId)
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && existsAfter(/databases/$(database)/documents/users/$(userId));
+          && (
+            (
+              docId == 'info'
+              && isValidPrivateAccount(incoming(), userId)
+              && incoming().createdAt == request.time
+              && incoming().updatedAt == request.time
+              && existsAfter(/databases/$(database)/documents/users/$(userId))
+            ) ||
+            (
+              docId == 'settings'
+              && isValidUserSettings(incoming(), userId)
+              && incoming().createdAt == request.time
+              && incoming().updatedAt == request.time
+              && exists(/databases/$(database)/documents/users/$(userId))
+            )
+          );
 
         allow update: if isVerifiedUser()
           && isValidId(userId)
           && isValidId(docId)
-          && docId == 'info'
           && isOwner(userId)
-          && isValidPrivateAccount(incoming(), userId)
+          && (
+            (
+              docId == 'info'
+              && isValidPrivateAccount(incoming(), userId)
+              && incoming().uid == existing().uid
+              && incoming().authMethod == existing().authMethod
+              && incoming().verified == existing().verified
+              && incoming().createdAt == existing().createdAt
+              && incoming().updatedAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'email',
+                'phone',
+                'dateOfBirth',
+                'updatedAt'
+              ])
+              && exists(/databases/$(database)/documents/users/$(userId))
+            ) ||
+            (
+              docId == 'settings'
+              && isValidUserSettings(incoming(), userId)
+              && incoming().uid == existing().uid
+              && incoming().createdAt == existing().createdAt
+              && incoming().updatedAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'profilePrivacy',
+                'postPrivacy',
+                'messagePrivacy',
+                'callPrivacy',
+                'showOnlineStatus',
+                'notifyLike',
+                'notifyComment',
+                'notifyFollow',
+                'notifyMessage',
+                'notifyCall',
+                'theme',
+                'language',
+                'updatedAt'
+              ])
+              && exists(/databases/$(database)/documents/users/$(userId))
+            )
+          );
+
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(docId)
+          && docId in ['info', 'settings']
+          && isOwner(userId);
+      }
+
+      match /loginActivity/{sessionId} {
+        allow get: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(sessionId)
+          && isOwner(userId);
+
+        allow list: if isVerifiedUser()
+          && isOwner(userId)
+          && resource.data.uid == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(sessionId)
+          && isOwner(userId)
+          && isValidLoginSession(incoming(), userId, sessionId)
+          && incoming().createdAt == request.time
+          && incoming().lastActiveAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(sessionId)
+          && isOwner(userId)
+          && isValidLoginSession(incoming(), userId, sessionId)
+          && incoming().id == existing().id
           && incoming().uid == existing().uid
           && incoming().authMethod == existing().authMethod
-          && incoming().verified == existing().verified
           && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
+          && incoming().lastActiveAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'email',
-            'phone',
-            'dateOfBirth',
-            'updatedAt'
+            'deviceName',
+            'browser',
+            'os',
+            'status',
+            'lastActiveAt'
           ])
           && exists(/databases/$(database)/documents/users/$(userId));
 
-        allow delete: if false;
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(sessionId)
+          && isOwner(userId);
       }
     }
 
@@ -1534,7 +1792,9 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['online', 'lastSeen', 'updatedAt']);
 
-      allow delete: if false;
+      allow delete: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId);
     }
 
     // REAL-TIME 1-ON-1 TYPING INDICATORS
@@ -1569,7 +1829,12 @@ service cloud.firestore {
 
     // POSTS + REACTIONS + COMMENTS (WITH REPLIES & PAGE POSTS)
     match /posts/{postId} {
-      allow get: if isVerifiedUser() && isValidId(postId);
+      allow get: if isVerifiedUser()
+        && isValidId(postId)
+        && (
+          existing().authorUid == request.auth.uid ||
+          existing().visibility == 'public'
+        );
       allow list: if isVerifiedUser() && (
         resource.data.authorUid == request.auth.uid ||
         resource.data.visibility == 'public'
@@ -1611,6 +1876,8 @@ service cloud.firestore {
           'duration',
           'commentsDisabled',
           'edited',
+          'postPrivacy',
+          'visibility',
           'updatedAt'
         ]);
 
@@ -2554,6 +2821,24 @@ service cloud.firestore {
       allow delete: if isVerifiedUser()
         && isValidId(otpId)
         && existing().uid == request.auth.uid;
+    }
+
+    // SUPPORT PROBLEM REPORTS (SETTINGS -> SUPPORT)
+    match /supportReports/{reportId} {
+      allow get: if isVerifiedUser()
+        && isValidId(reportId)
+        && existing().reporterUid == request.auth.uid;
+      allow list: if isVerifiedUser()
+        && resource.data.reporterUid == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(reportId)
+        && isValidSupportReport(incoming(), reportId)
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+      allow update: if false;
+      allow delete: if isVerifiedUser()
+        && isValidId(reportId)
+        && existing().reporterUid == request.auth.uid;
     }
   }
 }

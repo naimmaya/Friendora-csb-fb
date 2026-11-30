@@ -12,12 +12,17 @@
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
         "name": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "username": { "type": "string", "maxLength": 32, "pattern": "^[a-z0-9._]*$" },
         "bio": { "type": "string", "maxLength": 320 },
         "location": { "type": "string", "maxLength": 80 },
         "work": { "type": "string", "maxLength": 100 },
         "avatarUrl": { "type": "string", "maxLength": 450000 },
         "coverUrl": { "type": "string", "maxLength": 450000 },
         "visibility": { "type": "string", "enum": ["public"] },
+        "profilePrivacy": { "type": "string", "enum": ["public", "friends", "private"] },
+        "postPrivacy": { "type": "string", "enum": ["public", "friends", "only_me"] },
+        "messagePrivacy": { "type": "string", "enum": ["everyone", "friends", "nobody"] },
+        "callPrivacy": { "type": "string", "enum": ["everyone", "friends", "nobody"] },
         "status": { "type": "string", "enum": ["active", "suspended"] },
         "isSuspended": { "type": "boolean" },
         "reportCount": { "type": "number" },
@@ -165,7 +170,8 @@
         "pageName": { "type": "string", "maxLength": 80 },
         "pageAvatar": { "type": "string", "maxLength": 450000 },
         "pageCategory": { "type": "string", "maxLength": 40 },
-        "visibility": { "type": "string", "enum": ["public"] },
+        "postPrivacy": { "type": "string", "enum": ["public", "friends", "only_me"] },
+        "visibility": { "type": "string", "enum": ["public", "only_me"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -808,6 +814,79 @@
         "expireAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "uid", "email", "codeHash", "purpose", "createdAt", "expireAt"]
+    },
+    "UserSettingsDoc": {
+      "title": "UserSettingsDoc",
+      "description": "Owner-only privacy, notification, theme, and language settings stored at users/{userId}/private/settings.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "profilePrivacy": { "type": "string", "enum": ["public", "friends", "private"] },
+        "postPrivacy": { "type": "string", "enum": ["public", "friends", "only_me"] },
+        "messagePrivacy": { "type": "string", "enum": ["everyone", "friends", "nobody"] },
+        "callPrivacy": { "type": "string", "enum": ["everyone", "friends", "nobody"] },
+        "showOnlineStatus": { "type": "boolean" },
+        "notifyLike": { "type": "boolean" },
+        "notifyComment": { "type": "boolean" },
+        "notifyFollow": { "type": "boolean" },
+        "notifyMessage": { "type": "boolean" },
+        "notifyCall": { "type": "boolean" },
+        "theme": { "type": "string", "enum": ["light", "dark"] },
+        "language": { "type": "string", "enum": ["en", "bn"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "profilePrivacy",
+        "postPrivacy",
+        "messagePrivacy",
+        "callPrivacy",
+        "showOnlineStatus",
+        "notifyLike",
+        "notifyComment",
+        "notifyFollow",
+        "notifyMessage",
+        "notifyCall",
+        "theme",
+        "language",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LoginSession": {
+      "title": "LoginSession",
+      "description": "Owner-only login device activity record stored under users/{userId}/loginActivity/{sessionId}.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "deviceName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "browser": { "type": "string", "maxLength": 64 },
+        "os": { "type": "string", "maxLength": 64 },
+        "authMethod": { "type": "string", "enum": ["google", "email_otp", "phone_otp", "password"] },
+        "status": { "type": "string", "enum": ["active", "logged_out"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "lastActiveAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "deviceName", "browser", "os", "authMethod", "status", "createdAt", "lastActiveAt"]
+    },
+    "SupportReport": {
+      "title": "SupportReport",
+      "description": "User-submitted problem report saved to Cloud Firestore from Settings -> Support.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "reporterEmail": { "type": "string", "maxLength": 120 },
+        "category": { "type": "string", "enum": ["bug", "account", "privacy", "chat_calls", "performance", "other"] },
+        "subject": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "description": { "type": "string", "minLength": 5, "maxLength": 1500 },
+        "status": { "type": "string", "enum": ["open"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "reporterUid", "reporterName", "reporterEmail", "category", "subject", "description", "status", "createdAt"]
     }
   },
   "firestore": {
@@ -934,6 +1013,14 @@
     "/stories/{storyId}/reactions/{userId}": {
       "schema": { "$ref": "#/entities/StoryReaction" },
       "description": "Real-time user reactions (like, love, haha, wow, sad, angry) on a story."
+    },
+    "/users/{userId}/loginActivity/{sessionId}": {
+      "schema": { "$ref": "#/entities/LoginSession" },
+      "description": "Owner-only login device activity and active session tracking."
+    },
+    "/supportReports/{reportId}": {
+      "schema": { "$ref": "#/entities/SupportReport" },
+      "description": "User-submitted problem reports from Settings -> Support."
     },
     "/otpCodes/{otpId}": {
       "schema": { "$ref": "#/entities/OtpVerificationRecord" },

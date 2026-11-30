@@ -3,16 +3,19 @@ import {
   browserLocalPersistence,
   browserPopupRedirectResolver,
   createUserWithEmailAndPassword,
+  deleteUser,
   EmailAuthProvider,
   getAuth,
   GoogleAuthProvider,
   linkWithCredential,
+  reauthenticateWithCredential,
   RecaptchaVerifier,
   setPersistence,
   signInWithEmailAndPassword,
   signInWithPhoneNumber,
   signInWithPopup,
   signOut,
+  updatePassword,
   updateProfile,
   type ConfirmationResult,
   type PopupRedirectResolver,
@@ -286,16 +289,25 @@ export async function syncUserProfileToFirestore(
     }
   }
 
+  const rawUsername = typeof profile.username === 'string'
+    ? profile.username.trim().replace(/^@+/, '').replace(/[^a-zA-Z0-9._]/g, '').slice(0, 32)
+    : undefined;
+
   const batch = writeBatch(db);
   if (!existingPublic) {
     batch.set(publicRef, {
       uid: user.uid,
       name: validName,
+      username: rawUsername ?? '',
       bio: clampString(profile.bio, 320),
       location: clampString(profile.location, 80),
       work: clampString(profile.work, 100),
       avatarUrl: clampString(profile.avatar_url ?? user.photoURL ?? '', 450000),
       coverUrl: clampString(profile.cover_url ?? '', 450000),
+      profilePrivacy: profile.profile_privacy || 'public',
+      postPrivacy: profile.post_privacy || 'public',
+      messagePrivacy: profile.message_privacy || 'everyone',
+      callPrivacy: profile.call_privacy || 'everyone',
       visibility: 'public',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -311,6 +323,21 @@ export async function syncUserProfileToFirestore(
       visibility: 'public',
       updatedAt: serverTimestamp(),
     };
+    if (rawUsername !== undefined) {
+      updatePayload.username = rawUsername;
+    }
+    if (profile.profile_privacy) {
+      updatePayload.profilePrivacy = profile.profile_privacy;
+    }
+    if (profile.post_privacy) {
+      updatePayload.postPrivacy = profile.post_privacy;
+    }
+    if (profile.message_privacy) {
+      updatePayload.messagePrivacy = profile.message_privacy;
+    }
+    if (profile.call_privacy) {
+      updatePayload.callPrivacy = profile.call_privacy;
+    }
     if (nameChanged) {
       updatePayload.lastNameChangeAt = serverTimestamp();
     }
@@ -370,6 +397,7 @@ export async function syncUserProfileToFirestore(
 
 export async function loadUserProfileFromFirestore(user: User): Promise<{
   name?: string;
+  username?: string;
   bio?: string;
   location?: string;
   work?: string;
@@ -383,6 +411,10 @@ export async function loadUserProfileFromFirestore(user: User): Promise<{
   is_suspended?: boolean;
   report_count?: number;
   last_name_change_at?: string | null;
+  profile_privacy?: 'public' | 'friends' | 'private';
+  post_privacy?: 'public' | 'friends' | 'only_me';
+  message_privacy?: 'everyone' | 'friends' | 'nobody';
+  call_privacy?: 'everyone' | 'friends' | 'nobody';
 } | null> {
   if (!user.uid) return null;
   const publicRef = doc(db, 'users', user.uid);
@@ -400,6 +432,7 @@ export async function loadUserProfileFromFirestore(user: User): Promise<{
     const isSuspended = pub.isSuspended === true || pub.status === 'suspended';
     return {
       name: typeof pub.name === 'string' ? pub.name : undefined,
+      username: typeof pub.username === 'string' ? pub.username : undefined,
       bio: typeof pub.bio === 'string' ? pub.bio : undefined,
       location: typeof pub.location === 'string' ? pub.location : undefined,
       work: typeof pub.work === 'string' ? pub.work : undefined,
@@ -413,6 +446,22 @@ export async function loadUserProfileFromFirestore(user: User): Promise<{
       is_suspended: isSuspended,
       report_count: typeof pub.reportCount === 'number' ? pub.reportCount : 0,
       last_name_change_at: extractIsoTimestamp(pub.lastNameChangeAt),
+      profile_privacy:
+        pub.profilePrivacy === 'friends' || pub.profilePrivacy === 'private'
+          ? pub.profilePrivacy
+          : 'public',
+      post_privacy:
+        pub.postPrivacy === 'friends' || pub.postPrivacy === 'only_me'
+          ? pub.postPrivacy
+          : 'public',
+      message_privacy:
+        pub.messagePrivacy === 'friends' || pub.messagePrivacy === 'nobody'
+          ? pub.messagePrivacy
+          : 'everyone',
+      call_privacy:
+        pub.callPrivacy === 'friends' || pub.callPrivacy === 'nobody'
+          ? pub.callPrivacy
+          : 'everyone',
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, `users/${user.uid}`);
@@ -634,6 +683,88 @@ export async function tryFirebaseEmailSignIn(
     return {user: fresh, idToken};
   } catch {
     return null;
+  }
+}
+
+export async function changePasswordReal(
+  currentPassword: string,
+  newPassword: string,
+): Promise<void> {
+  const fbUser = auth.currentUser;
+  if (!fbUser) {
+    throw new Error('You must be signed in to change your password.');
+  }
+  if (!currentPassword) {
+    throw new Error('Please enter your current password.');
+  }
+  if (newPassword.length < 6) {
+    throw new Error('New password must be at least 6 characters long.');
+  }
+  if (currentPassword === newPassword) {
+    throw new Error('New password must be different from your current password.');
+  }
+
+  const idToken = await fbUser.getIdToken(true);
+  const res = await fetch('/api/auth/account/change-password', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({currentPassword, newPassword}),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    mode?: string;
+    error?: string;
+  };
+
+  if (!res.ok) {
+    throw new Error(data.error || 'Could not update password. Please verify your current password.');
+  }
+
+  if (data.ok && data.mode === 'bridge') {
+    return;
+  }
+
+  // Legacy Firebase Email/Password account: reauthenticate and update password directly in Firebase Auth
+  const hasPasswordProvider = fbUser.providerData?.some((p) => p.providerId === 'password');
+  if (!hasPasswordProvider || !fbUser.email) {
+    throw new Error(
+      'This account signs in via Google or Phone OTP without a local password. Manage your Google password in Google Account settings.',
+    );
+  }
+
+  try {
+    const credential = EmailAuthProvider.credential(fbUser.email, currentPassword);
+    await reauthenticateWithCredential(fbUser, credential);
+    await updatePassword(fbUser, newPassword);
+  } catch (err) {
+    const code = (err as {code?: string})?.code || '';
+    if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+      throw new Error('Current password is incorrect.');
+    }
+    if (code === 'auth/weak-password') {
+      throw new Error('Please choose a stronger password (at least 6 characters).');
+    }
+    if (code === 'auth/requires-recent-login') {
+      throw new Error('Please sign out and sign back in before changing your password.');
+    }
+    throw new Error(err instanceof Error ? err.message : 'Failed to update password.');
+  }
+}
+
+export async function deleteFirebaseAuthUser(fbUser: User): Promise<void> {
+  try {
+    await deleteUser(fbUser);
+  } catch (err) {
+    const code = (err as {code?: string})?.code || '';
+    if (code === 'auth/requires-recent-login') {
+      // Data has already been permanently deleted from Firestore & SQLite; sign out cleanly
+      await signOut(auth).catch(() => {});
+      return;
+    }
+    throw err;
   }
 }
 

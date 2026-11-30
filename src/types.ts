@@ -2,6 +2,7 @@ export interface UserProfile {
   id: number;
   uid?: string;
   name: string;
+  username?: string;
   email: string | null;
   phone: string | null;
   bio: string;
@@ -21,7 +22,16 @@ export interface UserProfile {
   is_suspended?: boolean;
   report_count?: number;
   last_name_change_at?: string | null;
+  profile_privacy?: ProfilePrivacyLevel;
+  post_privacy?: PostPrivacyLevel;
+  message_privacy?: ContactPrivacyLevel;
+  call_privacy?: ContactPrivacyLevel;
 }
+
+export type ProfilePrivacyLevel = 'public' | 'friends' | 'private';
+export type PostPrivacyLevel = 'public' | 'friends' | 'only_me';
+export type ContactPrivacyLevel = 'everyone' | 'friends' | 'nobody';
+export type AppLanguage = 'en' | 'bn';
 
 export interface CommentItem {
   id: number;
@@ -78,6 +88,7 @@ export interface PostItem {
   duration?: number;
   comments_disabled?: boolean;
   edited?: boolean;
+  post_privacy?: PostPrivacyLevel;
   page_id?: string | null;
   page_name?: string | null;
   page_avatar?: string | null;
@@ -273,6 +284,54 @@ export interface UserSettings {
   updated_at?: string;
 }
 
+export interface FirestoreUserSettings {
+  profilePrivacy: ProfilePrivacyLevel;
+  postPrivacy: PostPrivacyLevel;
+  messagePrivacy: ContactPrivacyLevel;
+  callPrivacy: ContactPrivacyLevel;
+  showOnlineStatus: boolean;
+  notifyLike: boolean;
+  notifyComment: boolean;
+  notifyFollow: boolean;
+  notifyMessage: boolean;
+  notifyCall: boolean;
+  theme: 'light' | 'dark';
+  language: AppLanguage;
+  updatedAt?: string;
+}
+
+export interface LoginActivityItem {
+  id: string;
+  uid: string;
+  deviceName: string;
+  browser: string;
+  os: string;
+  authMethod: 'google' | 'email_otp' | 'phone_otp' | 'password';
+  status: 'active' | 'logged_out';
+  createdAt: string;
+  lastActiveAt: string;
+}
+
+export type SupportReportCategory =
+  | 'bug'
+  | 'account'
+  | 'privacy'
+  | 'chat_calls'
+  | 'performance'
+  | 'other';
+
+export interface SupportReportItem {
+  id: string;
+  reporterUid: string;
+  reporterName: string;
+  reporterEmail: string;
+  category: SupportReportCategory;
+  subject: string;
+  description: string;
+  status: 'open' | 'reviewed' | 'resolved';
+  createdAt: string;
+}
+
 export interface DashboardStats {
   posts_count: number;
   total_likes: number;
@@ -386,12 +445,15 @@ export interface SecurityEmailItem {
 
 export type SettingsSection =
   | 'overview'
-  | 'personal-details'
-  | 'password-security'
+  | 'account'
+  | 'security'
   | 'privacy'
-  | 'blocked-people'
   | 'notifications'
-  | 'appearance';
+  | 'appearance'
+  | 'support'
+  | 'blocked-people'
+  | 'personal-details'
+  | 'password-security';
 
 export type AppView =
   | 'home'

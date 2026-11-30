@@ -43,6 +43,7 @@ import type {
   CommentItem,
   NetworkData,
   PostItem,
+  PostPrivacyLevel,
   ReactionType,
   SocialPageDoc,
   UserProfile,
@@ -78,6 +79,7 @@ interface ProfileViewProps {
   onDeletePostItem?: (postId: number) => Promise<void> | void;
   myBlockedUids?: Set<string>;
   blockedByOthersUids?: Set<string>;
+  defaultPostPrivacy?: PostPrivacyLevel;
   onOpenBlockedSettings?: () => void;
   onGoHome?: () => void;
 }
@@ -108,6 +110,7 @@ export function ProfileView({
   onDeletePostItem,
   myBlockedUids,
   blockedByOthersUids,
+  defaultPostPrivacy = 'public',
   onOpenBlockedSettings,
   onGoHome,
 }: ProfileViewProps) {
@@ -495,6 +498,23 @@ export function ProfileView({
   const displayedCover = isEditing ? editCoverUrl : profile.cover_url;
   const displayedAvatar = isEditing ? editAvatarUrl : profile.avatar_url;
 
+  // Enforce real Profile Privacy, Message Privacy & Call Privacy saved in Firestore
+  const isFriend = profile.friendship_status === 'friends';
+  const isProfileLockedByPrivacy =
+    !isOwnProfile &&
+    (profile.profile_privacy === 'private' ||
+      (profile.profile_privacy === 'friends' && !isFriend));
+  const canMessageThisUser =
+    isOwnProfile ||
+    profile.message_privacy === 'everyone' ||
+    !profile.message_privacy ||
+    (profile.message_privacy === 'friends' && isFriend);
+  const canCallThisUser =
+    isOwnProfile ||
+    profile.call_privacy === 'everyone' ||
+    !profile.call_privacy ||
+    (profile.call_privacy === 'friends' && isFriend);
+
   return (
     <div className="space-y-5">
       {/* Persistent Save Confirmation Banner */}
@@ -597,6 +617,11 @@ export function ProfileView({
                 <h1 className="text-2xl sm:text-3xl font-display font-bold text-[#111827] dark:text-white leading-tight">
                   {profile.name}
                 </h1>
+                {profile.username && (
+                  <p className="text-sm font-medium text-[#64748B] dark:text-[#94A3B8]">
+                    @{profile.username}
+                  </p>
+                )}
                 <div className="flex items-center gap-2 text-sm text-[#65676B] dark:text-[#9CA3AF] mt-1 tabular-nums flex-wrap">
                   <span>
                     <strong className="text-[#111827] dark:text-[#F3F4F6] font-semibold">
@@ -718,16 +743,18 @@ export function ProfileView({
                     <span>{profile.is_following ? 'Following' : 'Follow'}</span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => onOpenChat(profile)}
-                    className="inline-flex items-center gap-2 px-3.5 h-10 rounded-xl bg-[#F0F2F5] dark:bg-[#2A2D32] hover:bg-[#E4E6EB] dark:hover:bg-[#35383E] text-[#111827] dark:text-white text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    <MessageSquare className="w-4 h-4" />
-                    <span>Message</span>
-                  </button>
+                  {canMessageThisUser && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenChat(profile)}
+                      className="inline-flex items-center gap-2 px-3.5 h-10 rounded-xl bg-[#F0F2F5] dark:bg-[#2A2D32] hover:bg-[#E4E6EB] dark:hover:bg-[#35383E] text-[#111827] dark:text-white text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      <MessageSquare className="w-4 h-4" />
+                      <span>Message</span>
+                    </button>
+                  )}
 
-                  {onStartCall && profile.uid && (
+                  {onStartCall && profile.uid && canCallThisUser && (
                     <>
                       <button
                         type="button"
@@ -764,7 +791,7 @@ export function ProfileView({
             </div>
           </div>
 
-          {!isEditing && profile.bio && (
+          {!isEditing && !isProfileLockedByPrivacy && profile.bio && (
             <p className="mt-4 text-[15px] text-[#374151] dark:text-[#D1D5DB] max-w-2xl leading-relaxed">
               {profile.bio}
             </p>
@@ -1097,6 +1124,23 @@ export function ProfileView({
       </section>
 
       {/* Profile Content Grid */}
+      {isProfileLockedByPrivacy ? (
+        <div className="bg-white dark:bg-[#16191F] border border-[#E5E8EE] dark:border-[#252A34] rounded-2xl p-8 sm:p-10 text-center space-y-3">
+          <span className="w-12 h-12 mx-auto rounded-full bg-[#EFF6FF] dark:bg-[#1E3A8A]/30 text-[#1877F2] dark:text-[#60A5FA] flex items-center justify-center">
+            <Lock className="w-6 h-6" />
+          </span>
+          <h2 className="text-lg font-display font-bold text-[#0F172A] dark:text-white">
+            {profile.profile_privacy === 'private'
+              ? `${profile.name}'s profile is private`
+              : `${profile.name} locked their profile`}
+          </h2>
+          <p className="text-sm text-[#64748B] dark:text-[#94A3B8] max-w-md mx-auto">
+            {profile.profile_privacy === 'private'
+              ? 'Only the profile owner can view their bio, details, and posts.'
+              : 'Only friends can see what they share on their profile. Add them as a friend to see their updates.'}
+          </p>
+        </div>
+      ) : (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Left Intro Sidebar */}
         <aside className="lg:col-span-5 bg-white dark:bg-[#16191F] border border-[#E5E8EE] dark:border-[#252A34] rounded-2xl p-5 space-y-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
@@ -1270,6 +1314,7 @@ export function ProfileView({
               {isOwnProfile && (
                 <PostComposer
                   currentUser={currentUser}
+                  defaultPostPrivacy={defaultPostPrivacy}
                   onOpenProfile={onOpenProfile}
                   onPostCreated={(newPost) => {
                     onPostCreated?.(newPost);
@@ -1310,6 +1355,7 @@ export function ProfileView({
           )}
         </div>
       </div>
+      )}
 
       {/* Facebook-style 3-Dot Bottom Sheet (Copy Link, Share, Block, Report) */}
       <ProfileActionSheet

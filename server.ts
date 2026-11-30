@@ -1804,6 +1804,134 @@ app.post('/api/auth/otp/sync-account', async (req: Request, res: Response) => {
   res.json({ok: true, synced: true});
 });
 
+app.post('/api/auth/account/change-password', async (req: Request, res: Response) => {
+  const authHeader = String(req.headers.authorization || '');
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const {currentPassword, newPassword, firebaseIdToken} = req.body as {
+    currentPassword?: string;
+    newPassword?: string;
+    firebaseIdToken?: string;
+  };
+  const idToken = bearerToken || String(firebaseIdToken || '').trim();
+  if (!idToken) {
+    res.status(401).json({error: 'Authentication required. Please sign in again.'});
+    return;
+  }
+
+  const fb = await verifyFirebaseIdToken(idToken);
+  if (!fb) {
+    res.status(401).json({error: 'Session expired. Please sign in again.'});
+    return;
+  }
+
+  if (!currentPassword || !currentPassword.length) {
+    res.status(400).json({error: 'Please enter your current password.'});
+    return;
+  }
+  if (!newPassword || newPassword.length < 6 || newPassword.length > 128) {
+    res.status(400).json({error: 'New password must be between 6 and 128 characters.'});
+    return;
+  }
+  if (currentPassword === newPassword) {
+    res.status(400).json({error: 'New password must be different from your current password.'});
+    return;
+  }
+
+  const realEmail = fb.email && !fb.email.endsWith('@verve-auth.app') ? fb.email : null;
+  let user = db
+    .prepare('SELECT * FROM users WHERE firebase_uid = ? LIMIT 1')
+    .get(fb.uid) as UserRow | undefined;
+  if (!user && realEmail) {
+    user = db
+      .prepare('SELECT * FROM users WHERE lower(email) = ? LIMIT 1')
+      .get(realEmail) as UserRow | undefined;
+  }
+  if (!user && fb.phoneNumber) {
+    user = findUserByPhone(fb.phoneNumber);
+  }
+
+  if (!user || !user.firebase_bridge_secret) {
+    // Legacy Firebase Email/Password or OAuth account: let client handle Firebase Auth directly
+    res.json({ok: false, mode: 'firebase_direct'});
+    return;
+  }
+
+  if (!verifyPassword(currentPassword, user.password_hash)) {
+    res.status(401).json({error: 'Current password is incorrect.'});
+    return;
+  }
+
+  const nextHash = hashPassword(newPassword);
+  db.prepare('UPDATE users SET password_hash = ?, firebase_uid = COALESCE(firebase_uid, ?) WHERE id = ?').run(
+    nextHash,
+    fb.uid,
+    user.id,
+  );
+  try {
+    logSecurityEmail(
+      user.id,
+      'Your Verve password was changed',
+      'Your account password was successfully updated from Settings.',
+      'security',
+    );
+  } catch {
+    // Non-fatal
+  }
+
+  res.json({ok: true, mode: 'bridge'});
+});
+
+app.post('/api/auth/account/delete', async (req: Request, res: Response) => {
+  const authHeader = String(req.headers.authorization || '');
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const {firebaseIdToken} = req.body as {firebaseIdToken?: string};
+  const idToken = bearerToken || String(firebaseIdToken || '').trim();
+  if (!idToken) {
+    res.status(401).json({error: 'Authentication required.'});
+    return;
+  }
+
+  const fb = await verifyFirebaseIdToken(idToken);
+  if (!fb) {
+    res.status(401).json({error: 'Invalid or expired session token.'});
+    return;
+  }
+
+  const realEmail = fb.email && !fb.email.endsWith('@verve-auth.app') ? fb.email : null;
+  const matchedUsers = new Set<number>();
+  const byUid = db
+    .prepare('SELECT id FROM users WHERE firebase_uid = ?')
+    .all(fb.uid) as Array<{id: number}>;
+  for (const row of byUid) matchedUsers.add(row.id);
+
+  if (realEmail) {
+    const byEmail = db
+      .prepare('SELECT id FROM users WHERE lower(email) = ?')
+      .all(realEmail) as Array<{id: number}>;
+    for (const row of byEmail) matchedUsers.add(row.id);
+  }
+  if (fb.phoneNumber) {
+    const byPhone = findUserByPhone(fb.phoneNumber);
+    if (byPhone) matchedUsers.add(byPhone.id);
+  }
+
+  const deleteTx = db.transaction((ids: number[]) => {
+    for (const id of ids) {
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+      db.prepare('DELETE FROM users WHERE id = ?').run(id);
+    }
+    if (realEmail) {
+      db.prepare('DELETE FROM otp_challenges WHERE lower(destination) = ?').run(realEmail);
+    }
+    if (fb.phoneNumber) {
+      db.prepare('DELETE FROM otp_challenges WHERE destination = ?').run(fb.phoneNumber);
+    }
+  });
+
+  deleteTx(Array.from(matchedUsers));
+  res.json({ok: true, deleted: matchedUsers.size});
+});
+
 app.post('/api/auth/otp/password-login', (req: Request, res: Response) => {
   const {identifier, password} = req.body as {identifier?: string; password?: string};
   const trimmedId = (identifier || '').trim();

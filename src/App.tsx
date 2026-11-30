@@ -57,12 +57,15 @@ import {
 } from './lib/firebase';
 import {isAuthFlowHoldActive, syncFirebaseAccountApi} from './lib/otpAuth';
 import {
+  DEFAULT_USER_SETTINGS,
   deletePostPermanent,
   ensureAndLoadUserProfile,
   hidePostPermanent,
   markAllNotificationsReadPermanent,
   markMessagesReadPermanent,
   markNotificationReadPermanent,
+  recordLoginActivityPermanent,
+  saveUserSettingsPermanent,
   sendMessagePermanent,
   setTypingStatePermanent,
   subscribeBlockedByOthersPermanent,
@@ -77,6 +80,7 @@ import {
   subscribePublicUsers,
   subscribeSavedPostsPermanent,
   subscribeTypingStatesPermanent,
+  subscribeUserSettingsPermanent,
   toggleFollowPermanent,
   toggleReactionPermanent,
   toggleSavePostPermanent,
@@ -88,6 +92,7 @@ import {
   subscribeGroupsPermanent,
   subscribeIncomingGroupCalls,
 } from './lib/groupService';
+import {getAppStrings} from './lib/i18n';
 import {subscribePagesPermanent} from './lib/pageService';
 import type {
   AppView,
@@ -99,6 +104,7 @@ import type {
   ChatMessage,
   CommentItem,
   ConversationSummary,
+  FirestoreUserSettings,
   GroupCallDoc,
   NetworkData,
   NotificationItem,
@@ -169,9 +175,26 @@ function parseLocation() {
 export default function App() {
   const initialLoc = parseLocation();
 
-  // Theme state
+  // Theme & persisted Firestore user settings state
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     return document.documentElement.classList.contains('dark') ? 'dark' : 'light';
+  });
+  const [userSettings, setUserSettings] = useState<FirestoreUserSettings>(() => {
+    let savedTheme: 'light' | 'dark' = document.documentElement.classList.contains('dark')
+      ? 'dark'
+      : 'light';
+    let savedLang: 'en' | 'bn' = 'en';
+    try {
+      if (localStorage.getItem('verve_theme') === 'dark') savedTheme = 'dark';
+      if (localStorage.getItem('verve_language') === 'bn') savedLang = 'bn';
+    } catch {
+      // Ignore storage errors
+    }
+    return {
+      ...DEFAULT_USER_SETTINGS,
+      theme: savedTheme,
+      language: savedLang,
+    };
   });
 
   // Firebase Auth & routing state
@@ -183,7 +206,7 @@ export default function App() {
   const [appView, setAppView] = useState<AppView>(initialLoc.appView);
   const [activeProfileId, setActiveProfileId] = useState<number | null>(initialLoc.profileId);
   const [activePageId, setActivePageId] = useState<string | null>(initialLoc.pageId);
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>('overview');
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('account');
   const [globalError, setGlobalError] = useState<string | null>(null);
 
   // Permanent Cloud Firestore live state (ZERO mock/demo data)
@@ -232,21 +255,40 @@ export default function App() {
   const currentUserRef = useRef<UserProfile | null>(null);
   currentUserRef.current = currentUser;
 
+  const userSettingsRef = useRef<FirestoreUserSettings>(userSettings);
+  userSettingsRef.current = userSettings;
+
+  const friendUidSetRef = useRef<Set<string>>(new Set());
+
+  const applyTheme = useCallback((nextTheme: 'light' | 'dark') => {
+    if (nextTheme === 'dark') {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+    try {
+      localStorage.setItem('verve_theme', nextTheme);
+    } catch {
+      // Ignore storage errors
+    }
+    setTheme(nextTheme);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.lang = userSettings.language;
+  }, [userSettings.language]);
+
   function toggleTheme() {
-    setTheme((prev) => {
-      const next = prev === 'dark' ? 'light' : 'dark';
-      if (next === 'dark') {
-        document.documentElement.classList.add('dark');
-      } else {
-        document.documentElement.classList.remove('dark');
-      }
-      try {
-        localStorage.setItem('verve_theme', next);
-      } catch {
-        // Ignore
-      }
-      return next;
-    });
+    const next: 'light' | 'dark' = theme === 'dark' ? 'light' : 'dark';
+    applyTheme(next);
+    const updatedSettings: FirestoreUserSettings = {
+      ...userSettingsRef.current,
+      theme: next,
+    };
+    setUserSettings(updatedSettings);
+    if (currentUserRef.current?.uid) {
+      void saveUserSettingsPermanent(currentUserRef.current.uid, updatedSettings).catch(() => {});
+    }
   }
 
   // Navigation helpers synced with browser History API
@@ -348,6 +390,7 @@ export default function App() {
           if (!mounted || isAuthFlowHoldActive()) return;
           setPendingVerificationUser(null);
           setCurrentUser(profile);
+          void recordLoginActivityPermanent(refreshed);
           saveAccountToVault({
             user: profile,
             firebaseUid: refreshed.uid,
@@ -422,7 +465,40 @@ export default function App() {
     };
   }, [currentUser?.uid]);
 
-  // 2. REAL-TIME FIRESTORE SUBSCRIPTIONS: Users, Posts, Saved, Hidden, Notifications, Calls, Presence, Typing, Groups, Group Calls, Pages
+  // 2a. REAL-TIME PRESENCE HEARTBEAT (strictly respects Privacy -> Show Active Status setting!)
+  useEffect(() => {
+    const myUid = currentUser?.uid;
+    if (!myUid) return;
+
+    if (!userSettings.showOnlineStatus) {
+      void updatePresencePermanent(myUid, false);
+      return;
+    }
+
+    // Mark online immediately, refresh every 5 min (conserves Firestore quota), mark offline on unload
+    void updatePresencePermanent(myUid, true);
+    const heartbeat = window.setInterval(() => {
+      if (!document.hidden) {
+        void updatePresencePermanent(myUid, true);
+      }
+    }, 300000);
+    const handleVisibility = () => {
+      void updatePresencePermanent(myUid, !document.hidden);
+    };
+    const handleBeforeUnload = () => {
+      void updatePresencePermanent(myUid, false);
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+
+    return () => {
+      window.clearInterval(heartbeat);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [currentUser?.uid, userSettings.showOnlineStatus]);
+
+  // 2b. REAL-TIME FIRESTORE SUBSCRIPTIONS: Settings, Users, Posts, Saved, Hidden, Notifications, Calls, Presence, Typing, Groups, Group Calls, Pages
   useEffect(() => {
     const myUid = currentUser?.uid;
     if (!myUid) {
@@ -446,21 +522,17 @@ export default function App() {
 
     setLoadingPosts(true);
 
-    // Presence heartbeat: mark online immediately, refresh every 5 min (conserves Firestore quota), mark offline on unload
-    void updatePresencePermanent(myUid, true);
-    const heartbeat = window.setInterval(() => {
-      if (!document.hidden) {
-        void updatePresencePermanent(myUid, true);
+    const unsubSettings = subscribeUserSettingsPermanent(myUid, (loaded, existsInDb) => {
+      setUserSettings(loaded);
+      if (existsInDb) {
+        applyTheme(loaded.theme);
+        try {
+          localStorage.setItem('verve_language', loaded.language);
+        } catch {
+          // Ignore storage errors
+        }
       }
-    }, 300000);
-    const handleVisibility = () => {
-      void updatePresencePermanent(myUid, !document.hidden);
-    };
-    const handleBeforeUnload = () => {
-      void updatePresencePermanent(myUid, false);
-    };
-    document.addEventListener('visibilitychange', handleVisibility);
-    window.addEventListener('beforeunload', handleBeforeUnload);
+    });
 
     const unsubUsers = subscribePublicUsers(
       (users) => {
@@ -471,22 +543,32 @@ export default function App() {
             if (!prev || prev.uid !== myUid) return prev;
             if (
               prev.name === mine.name &&
+              prev.username === mine.username &&
               prev.bio === mine.bio &&
               prev.work === mine.work &&
               prev.location === mine.location &&
               prev.avatar_url === mine.avatar_url &&
-              prev.cover_url === mine.cover_url
+              prev.cover_url === mine.cover_url &&
+              prev.profile_privacy === mine.profile_privacy &&
+              prev.post_privacy === mine.post_privacy &&
+              prev.message_privacy === mine.message_privacy &&
+              prev.call_privacy === mine.call_privacy
             ) {
               return prev;
             }
             return {
               ...prev,
               name: mine.name,
+              username: mine.username,
               bio: mine.bio,
               work: mine.work,
               location: mine.location,
               avatar_url: mine.avatar_url,
               cover_url: mine.cover_url,
+              profile_privacy: mine.profile_privacy,
+              post_privacy: mine.post_privacy,
+              message_privacy: mine.message_privacy,
+              call_privacy: mine.call_privacy,
             };
           });
         }
@@ -544,6 +626,17 @@ export default function App() {
         setIncomingCall(null);
         return;
       }
+      if (call) {
+        const s = userSettingsRef.current;
+        if (!s.notifyCall || s.callPrivacy === 'nobody') {
+          setIncomingCall(null);
+          return;
+        }
+        if (s.callPrivacy === 'friends' && !friendUidSetRef.current.has(call.callerId)) {
+          setIncomingCall(null);
+          return;
+        }
+      }
       setIncomingCall(call);
     });
 
@@ -565,9 +658,7 @@ export default function App() {
     );
 
     return () => {
-      window.clearInterval(heartbeat);
-      document.removeEventListener('visibilitychange', handleVisibility);
-      window.removeEventListener('beforeunload', handleBeforeUnload);
+      unsubSettings();
       unsubUsers();
       unsubOwnStatus();
       unsubMyBlocks();
@@ -583,7 +674,7 @@ export default function App() {
       unsubGroupCalls();
       unsubPages();
     };
-  }, [currentUser?.uid]);
+  }, [currentUser?.uid, applyTheme]);
 
   // 3a. REAL-TIME FIRESTORE SUBSCRIPTION: Direct Messages + Call History (stable per UID — never tears down on profile updates!)
   useEffect(() => {
@@ -671,11 +762,18 @@ export default function App() {
       });
   }, [allUsers, messagesByPeer, currentUser?.uid]);
 
-  // Keep activeChatPeer synced with fresh Firestore profile updates
+  // Keep activeChatPeer synced with fresh Firestore profile & privacy updates
   useEffect(() => {
     if (!activeChatPeer) return;
     const fresh = allUsers.find((u) => u.id === activeChatPeer.id);
-    if (fresh && (fresh.name !== activeChatPeer.name || fresh.avatar_url !== activeChatPeer.avatar_url)) {
+    if (
+      fresh &&
+      (fresh.name !== activeChatPeer.name ||
+        fresh.avatar_url !== activeChatPeer.avatar_url ||
+        fresh.message_privacy !== activeChatPeer.message_privacy ||
+        fresh.call_privacy !== activeChatPeer.call_privacy ||
+        fresh.profile_privacy !== activeChatPeer.profile_privacy)
+    ) {
       setActiveChatPeer(fresh);
     }
   }, [allUsers, activeChatPeer]);
@@ -742,15 +840,52 @@ export default function App() {
     }
   }, [activeChatPeer, hiddenUserUids]);
 
-  // Decorated posts with real Firestore saved_by_me status (excludes blocked/suspended authors)
+  const friendUidSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const f of filteredNetwork.friends) {
+      if (f.uid) set.add(f.uid);
+    }
+    return set;
+  }, [filteredNetwork.friends]);
+  friendUidSetRef.current = friendUidSet;
+
+  // Decorated posts with real Firestore saved_by_me status (excludes blocked/suspended authors & enforces Post Privacy!)
   const decoratedPosts = useMemo(() => {
     return posts
-      .filter((p) => !p.author_uid || !hiddenUserUids.has(p.author_uid))
+      .filter((p) => {
+        if (p.author_uid && hiddenUserUids.has(p.author_uid)) return false;
+        if (p.author_uid && p.author_uid !== currentUser?.uid) {
+          if (p.post_privacy === 'only_me') return false;
+          if (p.post_privacy === 'friends' && !friendUidSet.has(p.author_uid)) return false;
+        }
+        return true;
+      })
       .map((p) => ({
         ...p,
         saved_by_me: Boolean(p.docId && savedPostDocIds.has(p.docId)),
       }));
-  }, [posts, savedPostDocIds, hiddenUserUids]);
+  }, [posts, savedPostDocIds, hiddenUserUids, currentUser?.uid, friendUidSet]);
+
+  // Real-time Notifications filtered by user's persisted Notification Preferences
+  const visibleNotifications = useMemo(() => {
+    return notifications.filter((n) => {
+      if (n.type === 'like') return userSettings.notifyLike;
+      if (n.type === 'comment') return userSettings.notifyComment;
+      if (n.type === 'follow' || n.type === 'friend_request' || n.type === 'friend_accepted') {
+        return userSettings.notifyFollow;
+      }
+      if (n.type === 'message') return userSettings.notifyMessage;
+      if (n.type === 'call') return userSettings.notifyCall;
+      return true;
+    });
+  }, [
+    notifications,
+    userSettings.notifyLike,
+    userSettings.notifyComment,
+    userSettings.notifyFollow,
+    userSettings.notifyMessage,
+    userSettings.notifyCall,
+  ]);
 
   // Filtered feed posts (excludes posts the user explicitly hid in Firestore)
   const visiblePosts = useMemo(() => {
@@ -780,20 +915,21 @@ export default function App() {
     pages,
   ]);
 
-  // Real-time online users from Cloud Firestore presence collection
+  // Real-time online users from Cloud Firestore presence collection (respects Show Active Status)
   const onlineUserIds = useMemo(() => {
     const now = Date.now();
     const ids = new Set<number>();
-    if (currentUser) ids.add(currentUser.id);
+    if (currentUser && userSettings.showOnlineStatus) ids.add(currentUser.id);
     for (const [uid, rec] of Object.entries(presenceByUid)) {
       if (!rec.online) continue;
+      if (uid === currentUser?.uid && !userSettings.showOnlineStatus) continue;
       const lastMs = rec.lastSeen ? new Date(rec.lastSeen).getTime() : 0;
       if (now - lastMs < 120000) {
         ids.add(uidToNumericId(uid));
       }
     }
     return Array.from(ids);
-  }, [presenceByUid, currentUser]);
+  }, [presenceByUid, currentUser, userSettings.showOnlineStatus]);
 
   // Convert real-time Firestore typingByPeerUid to numeric peerId map for ChatPanel
   const typingUsers = useMemo(() => {
@@ -804,10 +940,11 @@ export default function App() {
     return map;
   }, [typingByPeerUid]);
 
-  // Incoming Group Call popup (any ringing/active group call I haven't joined or declined)
+  // Incoming Group Call popup (respects Call notifications & Call privacy)
   const incomingGroupCall = useMemo(() => {
     const myUid = currentUser?.uid;
     if (!myUid || activeGroupCall) return null;
+    if (!userSettings.notifyCall || userSettings.callPrivacy === 'nobody') return null;
     return (
       activeGroupCallsList.find(
         (c) =>
@@ -816,7 +953,14 @@ export default function App() {
           !declinedGroupCallIds.has(c.id),
       ) || null
     );
-  }, [activeGroupCallsList, activeGroupCall, currentUser?.uid, declinedGroupCallIds]);
+  }, [
+    activeGroupCallsList,
+    activeGroupCall,
+    currentUser?.uid,
+    declinedGroupCallIds,
+    userSettings.notifyCall,
+    userSettings.callPrivacy,
+  ]);
 
   // Handlers
   function handleUserUpdated(updated: UserProfile) {
@@ -863,6 +1007,21 @@ export default function App() {
     setAcceptedCall(null);
     setActiveGroupCall(null);
     setMessagesByPeer({});
+    window.history.replaceState({}, '', '/login');
+    setAuthView('login');
+  }
+
+  function handleAccountDeleted() {
+    setCurrentUser(null);
+    setPendingVerificationUser(null);
+    setFloatingChatOpen(false);
+    setActiveChatPeer(null);
+    setOutgoingCallTarget(null);
+    setIncomingCall(null);
+    setAcceptedCall(null);
+    setActiveGroupCall(null);
+    setMessagesByPeer({});
+    setGlobalError(null);
     window.history.replaceState({}, '', '/login');
     setAuthView('login');
   }
@@ -990,6 +1149,28 @@ export default function App() {
     }
   }
 
+  function getPeerMessageBlockReason(peer: UserProfile | null): string | null {
+    if (!peer?.uid || peer.uid === currentUser?.uid) return null;
+    if (peer.message_privacy === 'nobody') {
+      return `${peer.name} has disabled direct messages in their privacy settings.`;
+    }
+    if (peer.message_privacy === 'friends' && !friendUidSet.has(peer.uid)) {
+      return `Only friends can message ${peer.name}. Send a friend request first.`;
+    }
+    return null;
+  }
+
+  function getPeerCallBlockReason(peer: UserProfile | null): string | null {
+    if (!peer?.uid || peer.uid === currentUser?.uid) return null;
+    if (peer.call_privacy === 'nobody') {
+      return `${peer.name} has disabled incoming calls in their privacy settings.`;
+    }
+    if (peer.call_privacy === 'friends' && !friendUidSet.has(peer.uid)) {
+      return `Only friends can call ${peer.name}.`;
+    }
+    return null;
+  }
+
   async function handleSendMessage(peerId: number, payload: OutgoingChatPayload) {
     if (!currentUser?.uid) return;
     const peer =
@@ -1000,6 +1181,11 @@ export default function App() {
     if (!peer?.uid) {
       setGlobalError('Recipient account is not available in Cloud Firestore yet.');
       return;
+    }
+    const blockReason = getPeerMessageBlockReason(peer);
+    if (blockReason) {
+      setGlobalError(blockReason);
+      throw new Error(blockReason);
     }
     try {
       await sendMessagePermanent(currentUser.uid, peer.uid, payload.content, undefined, {
@@ -1021,6 +1207,11 @@ export default function App() {
   function handleStartCall(peer: UserProfile, type: CallType) {
     if (!currentUser?.uid || !peer.uid) {
       setGlobalError('Both accounts must be verified to place a live Audio or Video call.');
+      return;
+    }
+    const callReason = getPeerCallBlockReason(peer);
+    if (callReason) {
+      setGlobalError(callReason);
       return;
     }
     requestCallNotificationPermission();
@@ -1069,7 +1260,9 @@ export default function App() {
   }
 
   async function handleMarkAllRead() {
-    const unreadIds = notifications.filter((n) => !n.read && n.docId).map((n) => n.docId!);
+    const unreadIds = visibleNotifications
+      .filter((n) => !n.read && n.docId)
+      .map((n) => n.docId!);
     if (unreadIds.length === 0) return;
     await markAllNotificationsReadPermanent(unreadIds);
   }
@@ -1182,9 +1375,10 @@ export default function App() {
     );
   }
 
-  const unreadNotifications = notifications.filter((n) => !n.read).length;
-  const unreadMessages = conversations.reduce((sum, c) => sum + c.unread_count, 0);
-  const pendingRequests = network.incomingRequests.length;
+  const appStrings = getAppStrings(userSettings.language);
+  const unreadNotifications = visibleNotifications.filter((n) => !n.read).length;
+  const unreadMessages = filteredConversations.reduce((sum, c) => sum + c.unread_count, 0);
+  const pendingRequests = filteredNetwork.incomingRequests.length;
   const resolvedProfileId = activeProfileId ?? currentUser.id;
   const onlineSet = new Set(onlineUserIds);
   const activeIncomingOrAcceptedCall = acceptedCall || incomingCall;
@@ -1288,7 +1482,7 @@ export default function App() {
                   : 'hover:text-[#111827] dark:hover:text-white'
               }`}
             >
-              Home
+              {appStrings.nav.home}
             </button>
             <button
               type="button"
@@ -1299,7 +1493,8 @@ export default function App() {
                   : 'hover:text-[#111827] dark:hover:text-white'
               }`}
             >
-              Friends{pendingRequests > 0 ? ` (${pendingRequests})` : ''}
+              {appStrings.nav.friends}
+              {pendingRequests > 0 ? ` (${pendingRequests})` : ''}
             </button>
             <button
               type="button"
@@ -1310,7 +1505,8 @@ export default function App() {
                   : 'hover:text-[#111827] dark:hover:text-white'
               }`}
             >
-              Messages{unreadMessages > 0 ? ` (${unreadMessages})` : ''}
+              {appStrings.nav.messages}
+              {unreadMessages > 0 ? ` (${unreadMessages})` : ''}
             </button>
             <button
               type="button"
@@ -1321,7 +1517,8 @@ export default function App() {
                   : 'hover:text-[#111827] dark:hover:text-white'
               }`}
             >
-              Notifications{unreadNotifications > 0 ? ` (${unreadNotifications})` : ''}
+              {appStrings.nav.notifications}
+              {unreadNotifications > 0 ? ` (${unreadNotifications})` : ''}
             </button>
             <button
               type="button"
@@ -1343,7 +1540,7 @@ export default function App() {
                   : 'hover:text-[#111827] dark:hover:text-white'
               }`}
             >
-              Menu
+              {appStrings.nav.menu}
             </button>
           </nav>
 
@@ -1441,7 +1638,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setSettingsSection('overview');
+                  setSettingsSection('account');
                   navigateApp('settings');
                 }}
                 className={`w-full px-3 py-2.5 rounded-xl flex items-center gap-2.5 text-sm font-medium transition-colors cursor-pointer ${
@@ -1451,7 +1648,7 @@ export default function App() {
                 }`}
               >
                 <Settings className="w-4 h-4" />
-                <span>Settings &amp; Privacy</span>
+                <span>{appStrings.nav.settings}</span>
               </button>
 
               <button
@@ -1461,7 +1658,7 @@ export default function App() {
               >
                 <span className="inline-flex items-center gap-2.5">
                   {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-                  <span>{theme === 'dark' ? 'Light Mode' : 'Dark Mode'}</span>
+                  <span>{theme === 'dark' ? appStrings.nav.lightMode : appStrings.nav.darkMode}</span>
                 </span>
               </button>
 
@@ -1471,7 +1668,7 @@ export default function App() {
                 className="w-full px-3 py-2.5 rounded-xl flex items-center gap-2.5 text-sm font-medium text-[#DC2626] dark:text-[#F87171] hover:bg-[#FEF2F2] dark:hover:bg-[#3B181A]/50 transition-colors cursor-pointer"
               >
                 <LogOut className="w-4 h-4" />
-                <span>Sign Out</span>
+                <span>{appStrings.nav.signOut}</span>
               </button>
             </div>
           </aside>
@@ -1479,12 +1676,14 @@ export default function App() {
           {/* CENTER VIEWPORT */}
           <main
             className={`flex-1 min-w-0 ${
-              appView === 'profile' ||
-              appView === 'messages' ||
-              appView === 'groups' ||
-              appView === 'pages'
-                ? 'max-w-[820px]'
-                : 'max-w-[660px]'
+              appView === 'settings'
+                ? 'max-w-[920px]'
+                : appView === 'profile' ||
+                    appView === 'messages' ||
+                    appView === 'groups' ||
+                    appView === 'pages'
+                  ? 'max-w-[820px]'
+                  : 'max-w-[660px]'
             }`}
           >
             {/* Mobile quick theme & sign-out strip when viewing Profile */}
@@ -1530,7 +1729,7 @@ export default function App() {
                     className="flex-1 min-w-0 h-10 px-3.5 rounded-full bg-[#F0F2F5] dark:bg-[#0E1014] hover:bg-[#E4E6EB] dark:hover:bg-[#1E222B] flex items-center gap-2 text-left text-sm text-[#64748B] dark:text-[#94A3B8] transition-colors cursor-pointer"
                   >
                     <Search className="w-4 h-4 shrink-0" />
-                    <span className="truncate">Search...</span>
+                    <span className="truncate">{appStrings.nav.search}</span>
                   </button>
 
                   <button
@@ -1570,6 +1769,7 @@ export default function App() {
 
                 <PostComposer
                   currentUser={currentUser}
+                  defaultPostPrivacy={userSettings.postPrivacy}
                   onOpenProfile={(uid) => navigateApp('profile', uid)}
                   onPostCreated={(newPost) => {
                     setPosts((prev) =>
@@ -1705,8 +1905,9 @@ export default function App() {
                 network={filteredNetwork}
                 myBlockedUids={myBlockedUids}
                 blockedByOthersUids={blockedByOthersUids}
+                defaultPostPrivacy={userSettings.postPrivacy}
                 onOpenBlockedSettings={() => {
-                  setSettingsSection('blocked-people');
+                  setSettingsSection('privacy');
                   navigateApp('settings');
                 }}
                 onGoHome={() => navigateApp('home')}
@@ -1720,7 +1921,7 @@ export default function App() {
                 onOpenChat={handleOpenChat}
                 onStartCall={handleStartCall}
                 onOpenAccountsCentre={() => {
-                  setSettingsSection('personal-details');
+                  setSettingsSection('account');
                   navigateApp('settings');
                 }}
                 onNetworkChanged={() => {}}
@@ -1787,7 +1988,7 @@ export default function App() {
             {/* NOTIFICATIONS VIEW */}
             {appView === 'notifications' && (
               <NotificationsPage
-                notifications={notifications}
+                notifications={visibleNotifications}
                 onMarkAllRead={handleMarkAllRead}
                 onNotificationClick={handleNotificationClick}
               />
@@ -1816,21 +2017,22 @@ export default function App() {
               />
             )}
 
-            {/* SETTINGS & PRIVACY VIEW */}
+            {/* PROFESSIONAL SETTINGS & PRIVACY CENTER */}
             {appView === 'settings' && (
               <SettingsView
                 currentUser={currentUser}
                 initialSection={settingsSection}
+                userSettings={userSettings}
                 theme={theme}
-                onToggleTheme={toggleTheme}
+                language={userSettings.language}
+                blockedUsers={myBlockedUsers}
+                onSetTheme={applyTheme}
+                onSettingsUpdated={setUserSettings}
+                onUserUpdated={handleUserUpdated}
                 onBackToMenu={() => navigateApp('menu')}
                 onOpenProfile={() => navigateApp('profile', currentUser.id)}
-                onOpenPages={() => {
-                  setActivePageId(null);
-                  navigateApp('pages');
-                }}
-                onUserUpdated={handleUserUpdated}
-                blockedUsers={myBlockedUsers}
+                onLogout={handleLogout}
+                onAccountDeleted={handleAccountDeleted}
               />
             )}
 
@@ -1962,11 +2164,11 @@ export default function App() {
           </main>
 
           {/* RIGHT REAL-TIME CHAT & NOTIFICATIONS RAIL (Desktop) */}
-          {appView !== 'messages' && appView !== 'groups' && (
+          {appView !== 'messages' && appView !== 'groups' && appView !== 'settings' && (
             <aside className="hidden xl:block w-[300px] shrink-0 sticky top-[5.25rem]">
               <RightRailPanel
                 conversations={filteredConversations}
-                notifications={notifications}
+                notifications={visibleNotifications}
                 onlineUserIds={onlineUserIds}
                 onSelectChat={handleOpenChat}
                 onMarkAllRead={handleMarkAllRead}
@@ -1995,6 +2197,8 @@ export default function App() {
             onClose={() => setFloatingChatOpen(false)}
             forwardUsers={visibleUsers}
             forwardGroups={groups}
+            messageBlockReason={getPeerMessageBlockReason(activeChatPeer)}
+            callBlockReason={getPeerCallBlockReason(activeChatPeer)}
           />
         </div>
       )}
@@ -2014,7 +2218,7 @@ export default function App() {
           }`}
         >
           <Home className="w-5 h-5" />
-          <span>Home</span>
+          <span>{appStrings.nav.home}</span>
         </button>
 
         <button
@@ -2027,7 +2231,10 @@ export default function App() {
           }`}
         >
           <Users className="w-5 h-5" />
-          <span>Friends{pendingRequests > 0 ? ` (${pendingRequests})` : ''}</span>
+          <span>
+            {appStrings.nav.friends}
+            {pendingRequests > 0 ? ` (${pendingRequests})` : ''}
+          </span>
         </button>
 
         <button
@@ -2040,7 +2247,10 @@ export default function App() {
           }`}
         >
           <MessageSquare className="w-5 h-5" />
-          <span>Chat{unreadMessages > 0 ? ` (${unreadMessages})` : ''}</span>
+          <span>
+            {appStrings.nav.messages}
+            {unreadMessages > 0 ? ` (${unreadMessages})` : ''}
+          </span>
         </button>
 
         <button
@@ -2053,7 +2263,10 @@ export default function App() {
           }`}
         >
           <Bell className="w-5 h-5" />
-          <span>Alerts{unreadNotifications > 0 ? ` (${unreadNotifications})` : ''}</span>
+          <span>
+            {appStrings.nav.notifications}
+            {unreadNotifications > 0 ? ` (${unreadNotifications})` : ''}
+          </span>
         </button>
 
         <button
@@ -2066,7 +2279,7 @@ export default function App() {
           }`}
         >
           <Menu className="w-5 h-5" />
-          <span>Menu</span>
+          <span>{appStrings.nav.menu}</span>
         </button>
       </nav>
     </div>

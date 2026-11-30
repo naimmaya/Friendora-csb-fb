@@ -15,23 +15,32 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import type {
+  AppLanguage,
   BlockedUserItem,
   ChatMessage,
   ChatMessageType,
   CommentItem,
+  ContactPrivacyLevel,
   ConversationSummary,
+  FirestoreUserSettings,
+  LoginActivityItem,
   NetworkData,
   NotificationItem,
   PostItem,
+  PostPrivacyLevel,
   PostReportReason,
   PresenceRecord,
+  ProfilePrivacyLevel,
   ProfileReportReason,
   ReactionType,
   SocialPageDoc,
+  SupportReportCategory,
+  SupportReportItem,
   UserProfile,
 } from '../types';
 import {
   db,
+  deleteFirebaseAuthUser,
   handleFirestoreError,
   isFirebaseUserVerified,
   loadUserProfileFromFirestore,
@@ -146,10 +155,28 @@ export async function compressImageForFirestore(
 
 export function mapPublicUserDoc(uid: string, data: Record<string, unknown>): UserProfile {
   const isSuspended = data.isSuspended === true || data.status === 'suspended';
+  const profilePrivacy: ProfilePrivacyLevel =
+    data.profilePrivacy === 'friends' || data.profilePrivacy === 'private'
+      ? data.profilePrivacy
+      : 'public';
+  const postPrivacy: PostPrivacyLevel =
+    data.postPrivacy === 'friends' || data.postPrivacy === 'only_me'
+      ? data.postPrivacy
+      : 'public';
+  const messagePrivacy: ContactPrivacyLevel =
+    data.messagePrivacy === 'friends' || data.messagePrivacy === 'nobody'
+      ? data.messagePrivacy
+      : 'everyone';
+  const callPrivacy: ContactPrivacyLevel =
+    data.callPrivacy === 'friends' || data.callPrivacy === 'nobody'
+      ? data.callPrivacy
+      : 'everyone';
+
   return {
     id: uidToNumericId(uid),
     uid,
     name: typeof data.name === 'string' && data.name.trim() ? data.name : 'Verve Member',
+    username: typeof data.username === 'string' ? data.username : '',
     email: null,
     phone: null,
     bio: typeof data.bio === 'string' ? data.bio : '',
@@ -162,6 +189,10 @@ export function mapPublicUserDoc(uid: string, data: Record<string, unknown>): Us
     is_suspended: isSuspended,
     report_count: typeof data.reportCount === 'number' ? data.reportCount : 0,
     last_name_change_at: data.lastNameChangeAt ? tsToIso(data.lastNameChangeAt) : null,
+    profile_privacy: profilePrivacy,
+    post_privacy: postPrivacy,
+    message_privacy: messagePrivacy,
+    call_privacy: callPrivacy,
   };
 }
 
@@ -216,6 +247,7 @@ export async function ensureAndLoadUserProfile(
     id: uidToNumericId(fbUser.uid),
     uid: fbUser.uid,
     name: existing.name || fbUser.displayName || 'Verve Member',
+    username: existing.username || '',
     email:
       (existing.email && !existing.email.endsWith('@verve-auth.app') ? existing.email : null) ||
       visibleFbEmail ||
@@ -232,6 +264,10 @@ export async function ensureAndLoadUserProfile(
     is_suspended: Boolean(existing.is_suspended || existing.status === 'suspended'),
     report_count: existing.report_count ?? 0,
     last_name_change_at: existing.last_name_change_at ?? null,
+    profile_privacy: existing.profile_privacy || 'public',
+    post_privacy: existing.post_privacy || 'public',
+    message_privacy: existing.message_privacy || 'everyone',
+    call_privacy: existing.call_privacy || 'everyone',
   };
 
   // Ensure legacy docs created before `visibility: 'public'` are upgraded silently (skip if suspended)
@@ -257,6 +293,7 @@ export async function saveUserProfilePermanent(
   fbUser: FirebaseUser,
   updates: {
     name: string;
+    username?: string;
     bio: string;
     work: string;
     location: string;
@@ -271,6 +308,10 @@ export async function saveUserProfilePermanent(
   if (cleanName.length < 2) {
     throw new Error('Display name must be at least 2 characters.');
   }
+  const cleanUsername =
+    updates.username !== undefined
+      ? updates.username.trim().replace(/^@+/, '').replace(/[^a-zA-Z0-9._]/g, '').slice(0, 32)
+      : undefined;
 
   const authMethod: FirebaseAuthMethod = fbUser.phoneNumber
     ? 'phone_otp'
@@ -283,6 +324,7 @@ export async function saveUserProfilePermanent(
     fbUser,
     {
       name: cleanName,
+      username: cleanUsername,
       bio: clamp(updates.bio, 320),
       work: clamp(updates.work, 100),
       location: clamp(updates.location, 80),
@@ -320,6 +362,7 @@ export async function saveUserProfilePermanent(
     id: uidToNumericId(fbUser.uid),
     uid: fbUser.uid,
     name: cleanName,
+    username: cleanUsername,
     email: updates.email ?? fbUser.email ?? null,
     phone: updates.phone ?? fbUser.phoneNumber ?? null,
     bio: clamp(updates.bio, 320),
@@ -463,101 +506,130 @@ async function hydratePostEngagement(
 
 /**
  * Real-time subscription to all permanent posts in Cloud Firestore (with reactions & comments).
+ * Combines public/friends posts + the signed-in user's own posts (including "only_me" private posts).
  */
 export function subscribePostsPermanent(
   currentUid: string,
   onUpdate: (posts: PostItem[]) => void,
   onError?: (err: unknown) => void,
 ): Unsubscribe {
-  const q = query(collection(db, 'posts'), where('visibility', '==', 'public'));
-  return onSnapshot(
-    q,
-    async (snap) => {
-      try {
-        const hydrated = await Promise.all(
-          snap.docs.map(async (d) => {
-            const data = d.data();
-            const postNumericId = uidToNumericId(d.id);
-            const authorUid = String(data.authorUid || '');
-            let engagement = {
-              likes_count: 0,
-              liked_by_me: false,
-              my_reaction: null as ReactionType | null,
-              reaction_counts: {} as Partial<Record<ReactionType, number>>,
-              comments: [] as CommentItem[],
-              comments_count: 0,
-            };
-            try {
-              engagement = await hydratePostEngagement(d.id, postNumericId, currentUid);
-            } catch {
-              // Keep base post visible even if subcollection read fails transiently
-            }
+  const publicQ = query(collection(db, 'posts'), where('visibility', '==', 'public'));
+  const ownQ = query(collection(db, 'posts'), where('authorUid', '==', currentUid));
 
-            const rawVideoField =
-              typeof data.videoUrl === 'string' && data.videoUrl.trim() ? data.videoUrl.trim() : null;
-            const rawImageField =
-              typeof data.imageUrl === 'string' && data.imageUrl.trim() ? data.imageUrl.trim() : null;
-            const looksLikeVideo = (url: string | null): boolean => {
-              if (!url) return false;
-              const lower = url.toLowerCase();
-              if (lower.startsWith('data:video/') || lower.startsWith('fsvideo://')) return true;
-              if (/\/uploads\/(?:.+\/)?vid_/.test(lower)) return true;
-              const noQuery = lower.split('?')[0].split('#')[0];
-              return (
-                /\.(mp4|webm|mov|m4v|ogv|ogg|3gp|mkv)$/i.test(noQuery) ||
-                lower.includes('%2fvideo.mp4') ||
-                lower.includes('/video.mp4')
-              );
-            };
-            const legacyVideoInImage = !rawVideoField && looksLikeVideo(rawImageField);
-            const rawVideoUrl = rawVideoField || (legacyVideoInImage ? rawImageField : null);
-            const rawImageUrl = legacyVideoInImage ? null : rawImageField;
-            const rawVideoThumb =
-              typeof data.videoThumbnail === 'string' && data.videoThumbnail.trim()
-                ? data.videoThumbnail.trim()
-                : rawVideoUrl
-                  ? rawImageUrl
-                  : null;
-            const resolvedMediaType: 'text' | 'image' | 'video' =
-              data.mediaType === 'video' || Boolean(rawVideoUrl)
-                ? 'video'
-                : data.mediaType === 'image' || Boolean(rawImageUrl)
-                  ? 'image'
-                  : 'text';
+  let publicDocs = new Map<string, Record<string, unknown>>();
+  let ownDocs = new Map<string, Record<string, unknown>>();
+  let disposed = false;
+  let seq = 0;
 
-            return {
-              id: postNumericId,
-              docId: d.id,
-              user_id: uidToNumericId(authorUid),
-              author_uid: authorUid,
-              content: String(data.content || ''),
-              image_url: rawImageUrl,
-              video_url: rawVideoUrl,
-              media_type: resolvedMediaType,
-              video_thumbnail: rawVideoThumb,
-              duration: typeof data.duration === 'number' && data.duration > 0 ? data.duration : 0,
-              comments_disabled: Boolean(data.commentsDisabled),
-              edited: Boolean(data.edited),
-              page_id: typeof data.pageId === 'string' && data.pageId ? data.pageId : null,
-              page_name: typeof data.pageName === 'string' && data.pageName ? data.pageName : null,
-              page_avatar: typeof data.pageAvatar === 'string' && data.pageAvatar ? data.pageAvatar : null,
-              page_category: typeof data.pageCategory === 'string' && data.pageCategory ? data.pageCategory : null,
-              created_at: tsToIso(data.createdAt),
-              author_name: String(data.authorName || 'Member'),
-              author_avatar: String(data.authorAvatar || ''),
-              author_work: typeof data.authorWork === 'string' ? data.authorWork : '',
-              ...engagement,
-            } satisfies PostItem;
-          }),
-        );
+  async function hydrateAndEmit() {
+    const runSeq = ++seq;
+    const merged = new Map<string, Record<string, unknown>>();
+    for (const [id, data] of publicDocs.entries()) merged.set(id, data);
+    for (const [id, data] of ownDocs.entries()) merged.set(id, data);
 
-        hydrated.sort(
-          (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
-        );
-        onUpdate(hydrated);
-      } catch (err) {
-        if (onError) onError(err);
+    try {
+      const hydrated = await Promise.all(
+        Array.from(merged.entries()).map(async ([docId, data]) => {
+          const postNumericId = uidToNumericId(docId);
+          const authorUid = String(data.authorUid || '');
+          let engagement = {
+            likes_count: 0,
+            liked_by_me: false,
+            my_reaction: null as ReactionType | null,
+            reaction_counts: {} as Partial<Record<ReactionType, number>>,
+            comments: [] as CommentItem[],
+            comments_count: 0,
+          };
+          try {
+            engagement = await hydratePostEngagement(docId, postNumericId, currentUid);
+          } catch {
+            // Keep base post visible even if subcollection read fails transiently
+          }
+
+          const rawVideoField =
+            typeof data.videoUrl === 'string' && data.videoUrl.trim() ? data.videoUrl.trim() : null;
+          const rawImageField =
+            typeof data.imageUrl === 'string' && data.imageUrl.trim() ? data.imageUrl.trim() : null;
+          const looksLikeVideo = (url: string | null): boolean => {
+            if (!url) return false;
+            const lower = url.toLowerCase();
+            if (lower.startsWith('data:video/') || lower.startsWith('fsvideo://')) return true;
+            if (/\/uploads\/(?:.+\/)?vid_/.test(lower)) return true;
+            const noQuery = lower.split('?')[0].split('#')[0];
+            return (
+              /\.(mp4|webm|mov|m4v|ogv|ogg|3gp|mkv)$/i.test(noQuery) ||
+              lower.includes('%2fvideo.mp4') ||
+              lower.includes('/video.mp4')
+            );
+          };
+          const legacyVideoInImage = !rawVideoField && looksLikeVideo(rawImageField);
+          const rawVideoUrl = rawVideoField || (legacyVideoInImage ? rawImageField : null);
+          const rawImageUrl = legacyVideoInImage ? null : rawImageField;
+          const rawVideoThumb =
+            typeof data.videoThumbnail === 'string' && data.videoThumbnail.trim()
+              ? data.videoThumbnail.trim()
+              : rawVideoUrl
+                ? rawImageUrl
+                : null;
+          const resolvedMediaType: 'text' | 'image' | 'video' =
+            data.mediaType === 'video' || Boolean(rawVideoUrl)
+              ? 'video'
+              : data.mediaType === 'image' || Boolean(rawImageUrl)
+                ? 'image'
+                : 'text';
+          const resolvedPostPrivacy: PostPrivacyLevel =
+            data.postPrivacy === 'only_me' || data.visibility === 'only_me'
+              ? 'only_me'
+              : data.postPrivacy === 'friends'
+                ? 'friends'
+                : 'public';
+
+          return {
+            id: postNumericId,
+            docId,
+            user_id: uidToNumericId(authorUid),
+            author_uid: authorUid,
+            content: String(data.content || ''),
+            image_url: rawImageUrl,
+            video_url: rawVideoUrl,
+            media_type: resolvedMediaType,
+            video_thumbnail: rawVideoThumb,
+            duration: typeof data.duration === 'number' && data.duration > 0 ? data.duration : 0,
+            comments_disabled: Boolean(data.commentsDisabled),
+            edited: Boolean(data.edited),
+            post_privacy: resolvedPostPrivacy,
+            page_id: typeof data.pageId === 'string' && data.pageId ? data.pageId : null,
+            page_name: typeof data.pageName === 'string' && data.pageName ? data.pageName : null,
+            page_avatar: typeof data.pageAvatar === 'string' && data.pageAvatar ? data.pageAvatar : null,
+            page_category: typeof data.pageCategory === 'string' && data.pageCategory ? data.pageCategory : null,
+            created_at: tsToIso(data.createdAt),
+            author_name: String(data.authorName || 'Member'),
+            author_avatar: String(data.authorAvatar || ''),
+            author_work: typeof data.authorWork === 'string' ? data.authorWork : '',
+            ...engagement,
+          } satisfies PostItem;
+        }),
+      );
+
+      if (disposed || runSeq !== seq) return;
+      hydrated.sort(
+        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
+      );
+      onUpdate(hydrated);
+    } catch (err) {
+      if (onError) onError(err);
+    }
+  }
+
+  const unsubPublic = onSnapshot(
+    publicQ,
+    (snap) => {
+      const next = new Map<string, Record<string, unknown>>();
+      for (const d of snap.docs) {
+        next.set(d.id, d.data() as Record<string, unknown>);
       }
+      publicDocs = next;
+      void hydrateAndEmit();
     },
     (error) => {
       if (onError) onError(error);
@@ -568,6 +640,27 @@ export function subscribePostsPermanent(
       }
     },
   );
+
+  const unsubOwn = onSnapshot(
+    ownQ,
+    (snap) => {
+      const next = new Map<string, Record<string, unknown>>();
+      for (const d of snap.docs) {
+        next.set(d.id, d.data() as Record<string, unknown>);
+      }
+      ownDocs = next;
+      void hydrateAndEmit();
+    },
+    () => {
+      // Non-fatal fallback
+    },
+  );
+
+  return () => {
+    disposed = true;
+    unsubPublic();
+    unsubOwn();
+  };
 }
 
 export function generatePostDocId(): string {
@@ -588,6 +681,7 @@ export async function createPostPermanent(
     videoThumbnail?: string | null;
     duration?: number;
     mediaType?: 'text' | 'image' | 'video';
+    postPrivacy?: PostPrivacyLevel;
     page?: SocialPageDoc | null;
   },
 ): Promise<PostItem> {
@@ -614,6 +708,13 @@ export async function createPostPermanent(
     payload.mediaType || (cleanVideo ? 'video' : cleanImage ? 'image' : 'text');
 
   const page = payload.page || null;
+  const resolvedPostPrivacy: PostPrivacyLevel = page
+    ? 'public'
+    : payload.postPrivacy === 'friends' || payload.postPrivacy === 'only_me'
+      ? payload.postPrivacy
+      : 'public';
+  const visibility: 'public' | 'only_me' = resolvedPostPrivacy === 'only_me' ? 'only_me' : 'public';
+
   const postId = payload.postId && /^[a-zA-Z0-9_-]{1,128}$/.test(payload.postId)
     ? payload.postId
     : makeDocId('post');
@@ -633,11 +734,12 @@ export async function createPostPermanent(
       duration: cleanDuration,
       commentsDisabled: false,
       edited: false,
+      postPrivacy: resolvedPostPrivacy,
       pageId: page ? clamp(page.pageId, 128) : '',
       pageName: page ? clamp(page.pageName, 80) : '',
       pageAvatar: page ? clamp(page.pagePhoto, 450000) : '',
       pageCategory: page ? clamp(page.category, 40) : '',
-      visibility: 'public',
+      visibility,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -658,6 +760,7 @@ export async function createPostPermanent(
     duration: cleanDuration,
     comments_disabled: false,
     edited: false,
+    post_privacy: resolvedPostPrivacy,
     page_id: page ? page.pageId : null,
     page_name: page ? page.pageName : null,
     page_avatar: page ? page.pagePhoto : null,
@@ -2215,4 +2318,480 @@ export async function unblockUserPermanent(
     handleFirestoreError(error, OperationType.DELETE, `blocks/${blockId}`);
   }
 }
+
+// =============================================================================
+// REAL FIRESTORE SETTINGS, LOGIN ACTIVITY, SUPPORT REPORTS & ACCOUNT DELETION
+// =============================================================================
+
+export const DEFAULT_USER_SETTINGS: FirestoreUserSettings = {
+  profilePrivacy: 'public',
+  postPrivacy: 'public',
+  messagePrivacy: 'everyone',
+  callPrivacy: 'everyone',
+  showOnlineStatus: true,
+  notifyLike: true,
+  notifyComment: true,
+  notifyFollow: true,
+  notifyMessage: true,
+  notifyCall: true,
+  theme: 'light',
+  language: 'en',
+};
+
+function parseSettingsDoc(data: Record<string, unknown> | undefined): FirestoreUserSettings {
+  if (!data) {
+    let savedTheme: 'light' | 'dark' = 'light';
+    let savedLang: AppLanguage = 'en';
+    try {
+      if (localStorage.getItem('verve_theme') === 'dark') savedTheme = 'dark';
+      if (localStorage.getItem('verve_language') === 'bn') savedLang = 'bn';
+    } catch {
+      // Ignore
+    }
+    return {...DEFAULT_USER_SETTINGS, theme: savedTheme, language: savedLang};
+  }
+  return {
+    profilePrivacy:
+      data.profilePrivacy === 'friends' || data.profilePrivacy === 'private'
+        ? data.profilePrivacy
+        : 'public',
+    postPrivacy:
+      data.postPrivacy === 'friends' || data.postPrivacy === 'only_me'
+        ? data.postPrivacy
+        : 'public',
+    messagePrivacy:
+      data.messagePrivacy === 'friends' || data.messagePrivacy === 'nobody'
+        ? data.messagePrivacy
+        : 'everyone',
+    callPrivacy:
+      data.callPrivacy === 'friends' || data.callPrivacy === 'nobody'
+        ? data.callPrivacy
+        : 'everyone',
+    showOnlineStatus: typeof data.showOnlineStatus === 'boolean' ? data.showOnlineStatus : true,
+    notifyLike: typeof data.notifyLike === 'boolean' ? data.notifyLike : true,
+    notifyComment: typeof data.notifyComment === 'boolean' ? data.notifyComment : true,
+    notifyFollow: typeof data.notifyFollow === 'boolean' ? data.notifyFollow : true,
+    notifyMessage: typeof data.notifyMessage === 'boolean' ? data.notifyMessage : true,
+    notifyCall: typeof data.notifyCall === 'boolean' ? data.notifyCall : true,
+    theme: data.theme === 'dark' ? 'dark' : 'light',
+    language: data.language === 'bn' ? 'bn' : 'en',
+    updatedAt: data.updatedAt ? tsToIso(data.updatedAt) : undefined,
+  };
+}
+
+export function subscribeUserSettingsPermanent(
+  uid: string,
+  onUpdate: (settings: FirestoreUserSettings, existsInDb: boolean) => void,
+): Unsubscribe {
+  const ref = doc(db, 'users', uid, 'private', 'settings');
+  return onSnapshot(
+    ref,
+    (snap) => {
+      const parsed = parseSettingsDoc(snap.exists() ? (snap.data() as Record<string, unknown>) : undefined);
+      onUpdate(parsed, snap.exists());
+    },
+    () => {
+      onUpdate(parseSettingsDoc(undefined), false);
+    },
+  );
+}
+
+/**
+ * Persist user settings to `users/{uid}/private/settings` AND mirror public privacy flags
+ * (`profilePrivacy`, `postPrivacy`, `messagePrivacy`, `callPrivacy`) onto `users/{uid}`
+ * so other users' clients enforce your privacy controls in real time.
+ */
+export async function saveUserSettingsPermanent(
+  uid: string,
+  nextSettings: FirestoreUserSettings,
+): Promise<FirestoreUserSettings> {
+  const settingsRef = doc(db, 'users', uid, 'private', 'settings');
+  const publicRef = doc(db, 'users', uid);
+
+  const normalized: FirestoreUserSettings = {
+    profilePrivacy:
+      nextSettings.profilePrivacy === 'friends' || nextSettings.profilePrivacy === 'private'
+        ? nextSettings.profilePrivacy
+        : 'public',
+    postPrivacy:
+      nextSettings.postPrivacy === 'friends' || nextSettings.postPrivacy === 'only_me'
+        ? nextSettings.postPrivacy
+        : 'public',
+    messagePrivacy:
+      nextSettings.messagePrivacy === 'friends' || nextSettings.messagePrivacy === 'nobody'
+        ? nextSettings.messagePrivacy
+        : 'everyone',
+    callPrivacy:
+      nextSettings.callPrivacy === 'friends' || nextSettings.callPrivacy === 'nobody'
+        ? nextSettings.callPrivacy
+        : 'everyone',
+    showOnlineStatus: Boolean(nextSettings.showOnlineStatus),
+    notifyLike: Boolean(nextSettings.notifyLike),
+    notifyComment: Boolean(nextSettings.notifyComment),
+    notifyFollow: Boolean(nextSettings.notifyFollow),
+    notifyMessage: Boolean(nextSettings.notifyMessage),
+    notifyCall: Boolean(nextSettings.notifyCall),
+    theme: nextSettings.theme === 'dark' ? 'dark' : 'light',
+    language: nextSettings.language === 'bn' ? 'bn' : 'en',
+  };
+
+  try {
+    const [settingsSnap, pubSnap] = await Promise.all([getDoc(settingsRef), getDoc(publicRef)]);
+    const batch = writeBatch(db);
+
+    if (!settingsSnap.exists()) {
+      batch.set(settingsRef, {
+        uid,
+        ...normalized,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.update(settingsRef, {
+        ...normalized,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    if (pubSnap.exists()) {
+      batch.update(publicRef, {
+        profilePrivacy: normalized.profilePrivacy,
+        postPrivacy: normalized.postPrivacy,
+        messagePrivacy: normalized.messagePrivacy,
+        callPrivacy: normalized.callPrivacy,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/private/settings`);
+  }
+
+  try {
+    localStorage.setItem('verve_theme', normalized.theme);
+    localStorage.setItem('verve_language', normalized.language);
+  } catch {
+    // Ignore storage errors
+  }
+
+  return {...normalized, updatedAt: new Date().toISOString()};
+}
+
+function detectClientDevice(): {deviceName: string; browser: string; os: string} {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  let os = 'Desktop';
+  if (/Android/i.test(ua)) os = 'Android';
+  else if (/iPhone/i.test(ua)) os = 'iPhone (iOS)';
+  else if (/iPad/i.test(ua)) os = 'iPadOS';
+  else if (/Mac OS X/i.test(ua)) os = 'macOS';
+  else if (/Windows/i.test(ua)) os = 'Windows';
+  else if (/Linux/i.test(ua)) os = 'Linux';
+
+  let browser = 'Web Browser';
+  if (/Edg\//i.test(ua)) browser = 'Microsoft Edge';
+  else if (/OPR\//i.test(ua)) browser = 'Opera';
+  else if (/Chrome\//i.test(ua)) browser = 'Google Chrome';
+  else if (/Firefox\//i.test(ua)) browser = 'Mozilla Firefox';
+  else if (/Safari\//i.test(ua)) browser = 'Safari';
+
+  return {
+    deviceName: `${browser} on ${os}`.slice(0, 120),
+    browser: browser.slice(0, 64),
+    os: os.slice(0, 64),
+  };
+}
+
+export function getCurrentDeviceSessionId(): string {
+  const key = 'verve_device_session_id';
+  try {
+    const existing = localStorage.getItem(key);
+    if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
+      return existing;
+    }
+    const created = makeDocId('sess').slice(0, 48);
+    localStorage.setItem(key, created);
+    return created;
+  } catch {
+    return 'sess_browser_default';
+  }
+}
+
+export async function recordLoginActivityPermanent(fbUser: FirebaseUser): Promise<string> {
+  const sessionId = getCurrentDeviceSessionId();
+  const uid = fbUser.uid;
+  if (!uid) return sessionId;
+
+  const authMethod: 'google' | 'email_otp' | 'phone_otp' | 'password' = fbUser.phoneNumber
+    ? 'phone_otp'
+    : fbUser.providerData?.some((p) => p.providerId === 'google.com')
+      ? 'google'
+      : 'email_otp';
+
+  const {deviceName, browser, os} = detectClientDevice();
+  const ref = doc(db, 'users', uid, 'loginActivity', sessionId);
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        id: sessionId,
+        uid,
+        deviceName,
+        browser,
+        os,
+        authMethod,
+        status: 'active',
+        createdAt: serverTimestamp(),
+        lastActiveAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        deviceName,
+        browser,
+        os,
+        status: 'active',
+        lastActiveAt: serverTimestamp(),
+      });
+    }
+  } catch {
+    // Non-fatal background audit write
+  }
+  return sessionId;
+}
+
+export function subscribeLoginActivityPermanent(
+  uid: string,
+  onUpdate: (sessions: LoginActivityItem[]) => void,
+): Unsubscribe {
+  const q = query(collection(db, 'users', uid, 'loginActivity'), where('uid', '==', uid));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: LoginActivityItem[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          const method = data.authMethod;
+          const authMethod: LoginActivityItem['authMethod'] =
+            method === 'google' || method === 'phone_otp' || method === 'password'
+              ? method
+              : 'email_otp';
+          return {
+            id: d.id,
+            uid: String(data.uid || uid),
+            deviceName: String(data.deviceName || 'Web Browser'),
+            browser: String(data.browser || 'Browser'),
+            os: String(data.os || 'Desktop'),
+            authMethod,
+            status: (data.status === 'logged_out'
+              ? 'logged_out'
+              : 'active') as LoginActivityItem['status'],
+            createdAt: tsToIso(data.createdAt),
+            lastActiveAt: tsToIso(data.lastActiveAt),
+          };
+        })
+        .sort((a, b) => new Date(b.lastActiveAt).getTime() - new Date(a.lastActiveAt).getTime());
+      onUpdate(list);
+    },
+    () => {
+      onUpdate([]);
+    },
+  );
+}
+
+export async function logoutLoginSessionPermanent(uid: string, sessionId: string): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'users', uid, 'loginActivity', sessionId), {
+      status: 'logged_out',
+      lastActiveAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/loginActivity/${sessionId}`);
+  }
+}
+
+export async function deleteLoginSessionPermanent(uid: string, sessionId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'loginActivity', sessionId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `users/${uid}/loginActivity/${sessionId}`);
+  }
+}
+
+export async function logoutAllOtherSessionsPermanent(
+  uid: string,
+  currentSessionId: string,
+): Promise<number> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'users', uid, 'loginActivity'), where('uid', '==', uid)),
+    );
+    const others = snap.docs.filter((d) => d.id !== currentSessionId && d.data()?.status === 'active');
+    if (others.length === 0) return 0;
+    const batch = writeBatch(db);
+    others.forEach((d) => {
+      batch.update(d.ref, {
+        status: 'logged_out',
+        lastActiveAt: serverTimestamp(),
+      });
+    });
+    await batch.commit();
+    return others.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/loginActivity`);
+  }
+}
+
+export async function submitSupportReportPermanent(
+  user: UserProfile,
+  payload: {
+    category: SupportReportCategory;
+    subject: string;
+    description: string;
+  },
+): Promise<SupportReportItem> {
+  if (!user.uid) throw new Error('You must be signed in to submit a report.');
+  const cleanSubject = clamp(payload.subject, 120);
+  const cleanDesc = clamp(payload.description, 1500);
+  if (cleanSubject.length < 2) {
+    throw new Error('Please enter a short subject (at least 2 characters).');
+  }
+  if (cleanDesc.length < 5) {
+    throw new Error('Please describe the problem (at least 5 characters).');
+  }
+
+  const reportId = makeDocId('sup');
+  const reporterName = clamp(user.name, 60) || 'Verve Member';
+  const reporterEmail = clamp(user.email || user.phone || '', 120);
+  try {
+    await setDoc(doc(db, 'supportReports', reportId), {
+      id: reportId,
+      reporterUid: user.uid,
+      reporterName,
+      reporterEmail,
+      category: payload.category,
+      subject: cleanSubject,
+      description: cleanDesc,
+      status: 'open',
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `supportReports/${reportId}`);
+  }
+
+  return {
+    id: reportId,
+    reporterUid: user.uid,
+    reporterName,
+    reporterEmail,
+    category: payload.category,
+    subject: cleanSubject,
+    description: cleanDesc,
+    status: 'open',
+    createdAt: new Date().toISOString(),
+  };
+}
+
+export function subscribeMySupportReportsPermanent(
+  uid: string,
+  onUpdate: (reports: SupportReportItem[]) => void,
+): Unsubscribe {
+  const q = query(collection(db, 'supportReports'), where('reporterUid', '==', uid));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: SupportReportItem[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            reporterUid: String(data.reporterUid || uid),
+            reporterName: String(data.reporterName || 'Member'),
+            reporterEmail: String(data.reporterEmail || ''),
+            category: (data.category || 'other') as SupportReportCategory,
+            subject: String(data.subject || ''),
+            description: String(data.description || ''),
+            status: (data.status === 'resolved' || data.status === 'reviewed'
+              ? data.status
+              : 'open') as SupportReportItem['status'],
+            createdAt: tsToIso(data.createdAt),
+          };
+        })
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      onUpdate(list);
+    },
+    () => {
+      onUpdate([]);
+    },
+  );
+}
+
+/**
+ * Permanently delete the signed-in user's account from SQLite backend, Cloud Firestore
+ * (posts, stories, saved, hidden, blocks, supportReports, loginActivity, private info/settings,
+ * presence, and public profile), and Firebase Auth.
+ */
+export async function deleteUserAccountDataPermanent(fbUser: FirebaseUser): Promise<void> {
+  const uid = fbUser.uid;
+  if (!uid) throw new Error('Not signed in.');
+
+  // 1. Delete from SQLite auth backend (verified by Firebase ID Token)
+  try {
+    const idToken = await fbUser.getIdToken(true);
+    await fetch('/api/auth/account/delete', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({}),
+    });
+  } catch {
+    // Continue wiping Firestore even if SQLite user did not exist
+  }
+
+  // 2. Delete user-owned Firestore documents while still authenticated
+  const safeDeleteQuery = async (qRef: ReturnType<typeof query>) => {
+    try {
+      const snap = await getDocs(qRef);
+      if (snap.empty) return;
+      // Commit in chunks of 400 (well under Firestore 500 writeBatch limit)
+      for (let i = 0; i < snap.docs.length; i += 400) {
+        const chunk = snap.docs.slice(i, i + 400);
+        const batch = writeBatch(db);
+        chunk.forEach((d) => batch.delete(d.ref));
+        await batch.commit();
+      }
+    } catch {
+      // Best-effort per collection so one missing collection never blocks full deletion
+    }
+  };
+
+  await Promise.all([
+    safeDeleteQuery(query(collection(db, 'posts'), where('authorUid', '==', uid))),
+    safeDeleteQuery(query(collection(db, 'stories'), where('userId', '==', uid))),
+    safeDeleteQuery(query(collection(db, 'saved'), where('userUid', '==', uid))),
+    safeDeleteQuery(query(collection(db, 'hiddenPosts'), where('userUid', '==', uid))),
+    safeDeleteQuery(query(collection(db, 'blocks'), where('blockerUid', '==', uid))),
+    safeDeleteQuery(query(collection(db, 'supportReports'), where('reporterUid', '==', uid))),
+    safeDeleteQuery(query(collection(db, 'users', uid, 'loginActivity'), where('uid', '==', uid))),
+  ]);
+
+  await Promise.all([
+    deleteDoc(doc(db, 'users', uid, 'private', 'settings')).catch(() => {}),
+    deleteDoc(doc(db, 'users', uid, 'private', 'info')).catch(() => {}),
+    deleteDoc(doc(db, 'presence', uid)).catch(() => {}),
+  ]);
+
+  // Delete public user profile doc last (after subcollections)
+  try {
+    await deleteDoc(doc(db, 'users', uid));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `users/${uid}`);
+  }
+
+  // 3. Delete Firebase Auth account
+  await deleteFirebaseAuthUser(fbUser);
+}
+
 

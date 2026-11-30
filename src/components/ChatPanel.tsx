@@ -208,6 +208,8 @@ interface ChatWindowProps {
   compact?: boolean;
   forwardUsers?: UserProfile[];
   forwardGroups?: ChatGroupDoc[];
+  messageBlockReason?: string | null;
+  callBlockReason?: string | null;
 }
 
 export function ChatConversationWindow({
@@ -225,6 +227,8 @@ export function ChatConversationWindow({
   compact = false,
   forwardUsers = [],
   forwardGroups = [],
+  messageBlockReason = null,
+  callBlockReason = null,
 }: ChatWindowProps) {
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const [forwardingMessage, setForwardingMessage] = useState<UnifiedBubbleMessage | null>(null);
@@ -292,19 +296,21 @@ export function ChatConversationWindow({
             <>
               <button
                 type="button"
-                onClick={() => onStartCall(peer, 'audio')}
-                title="Start Audio Call"
+                disabled={Boolean(callBlockReason)}
+                onClick={() => !callBlockReason && onStartCall(peer, 'audio')}
+                title={callBlockReason || 'Start Audio Call'}
                 aria-label={`Audio call ${peer.name}`}
-                className="w-9 h-9 rounded-full text-[#1877F2] dark:text-[#60A5FA] hover:bg-[#1877F2]/10 dark:hover:bg-[#3B82F6]/15 flex items-center justify-center transition-colors cursor-pointer"
+                className="w-9 h-9 rounded-full text-[#1877F2] dark:text-[#60A5FA] hover:bg-[#1877F2]/10 dark:hover:bg-[#3B82F6]/15 flex items-center justify-center transition-colors disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
               >
                 <Phone className="w-[18px] h-[18px]" />
               </button>
               <button
                 type="button"
-                onClick={() => onStartCall(peer, 'video')}
-                title="Start Video Call"
+                disabled={Boolean(callBlockReason)}
+                onClick={() => !callBlockReason && onStartCall(peer, 'video')}
+                title={callBlockReason || 'Start Video Call'}
                 aria-label={`Video call ${peer.name}`}
-                className="w-9 h-9 rounded-full text-[#1877F2] dark:text-[#60A5FA] hover:bg-[#1877F2]/10 dark:hover:bg-[#3B82F6]/15 flex items-center justify-center transition-colors cursor-pointer"
+                className="w-9 h-9 rounded-full text-[#1877F2] dark:text-[#60A5FA] hover:bg-[#1877F2]/10 dark:hover:bg-[#3B82F6]/15 flex items-center justify-center transition-colors disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
               >
                 <Video className="w-[19px] h-[19px]" />
               </button>
@@ -391,18 +397,24 @@ export function ChatConversationWindow({
       </div>
 
       {/* Messenger-style Input: [Emoji] [Message] [Attach] [Camera] [Mic/Send] */}
-      <ChatInputBar
-        chatId={
-          currentUser.uid && peer.uid
-            ? [currentUser.uid, peer.uid].sort().join('_')
-            : `${currentUser.id}_${peer.id}`
-        }
-        uploadFolder={`direct_chats/${currentUser.uid || 'user'}`}
-        placeholder="Message..."
-        compact={compact}
-        onSend={(payload) => onSendMessage(peer.id, payload)}
-        onTypingChange={(typing) => onTyping(peer.id, typing)}
-      />
+      {messageBlockReason ? (
+        <div className="px-4 py-3 border-t border-[#E5E8EE] dark:border-[#252A34] bg-[#F8FAFC] dark:bg-[#0E1014] text-center text-xs text-[#64748B] dark:text-[#94A3B8]">
+          {messageBlockReason}
+        </div>
+      ) : (
+        <ChatInputBar
+          chatId={
+            currentUser.uid && peer.uid
+              ? [currentUser.uid, peer.uid].sort().join('_')
+              : `${currentUser.id}_${peer.id}`
+          }
+          uploadFolder={`direct_chats/${currentUser.uid || 'user'}`}
+          placeholder="Message..."
+          compact={compact}
+          onSend={(payload) => onSendMessage(peer.id, payload)}
+          onTypingChange={(typing) => onTyping(peer.id, typing)}
+        />
+      )}
 
       {forwardingMessage && (
         <ForwardMediaModal
@@ -779,6 +791,22 @@ export function MessagesPage({
                 selectedPeer.uid ? presenceByUid[selectedPeer.uid]?.lastSeen : undefined
               }
               isPeerTyping={Boolean(typingUsers[selectedPeer.id])}
+              messageBlockReason={
+                selectedPeer.message_privacy === 'nobody'
+                  ? `${selectedPeer.name} is not accepting direct messages right now.`
+                  : selectedPeer.message_privacy === 'friends' &&
+                      !friends.some((f) => f.id === selectedPeer.id)
+                    ? `Only friends can message ${selectedPeer.name}.`
+                    : null
+              }
+              callBlockReason={
+                selectedPeer.call_privacy === 'nobody'
+                  ? `${selectedPeer.name} has disabled incoming calls.`
+                  : selectedPeer.call_privacy === 'friends' &&
+                      !friends.some((f) => f.id === selectedPeer.id)
+                    ? `Only friends can call ${selectedPeer.name}.`
+                    : null
+              }
               onSendMessage={onSendMessage}
               onTyping={onTyping}
               onOpenProfile={onOpenProfile}
