@@ -57,7 +57,15 @@ import {
   verifyOtpCodeApi,
   type OtpAuditMeta,
 } from '../lib/otpAuth';
-import type {AuthView, UserProfile} from '../types';
+import {sendEmailJsOtp} from '../lib/emailjsOtp';
+import {
+  getClientDeviceModelHint,
+  getClientTimezone,
+  getSecurityDeviceKey,
+  sendLogin2faChallengeCodeApi,
+  verifyLogin2faChallengeApi,
+} from '../lib/securityCenterApi';
+import type {AuthView, TwoFactorMethod, UserProfile} from '../types';
 import {ContactFormCard} from './ContactFormCard';
 import {Avatar, CoverImage} from './MediaImage';
 import {OtpCodeInput} from './OtpCodeInput';
@@ -193,6 +201,18 @@ export function AuthGate({
   const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [savedAccounts, setSavedAccounts] = useState<VaultAccountRecord[]>([]);
   const [loginSuccessMsg, setLoginSuccessMsg] = useState<string | null>(null);
+  const [pending2fa, setPending2fa] = useState<{
+    challengeId: string;
+    methods: TwoFactorMethod[];
+    activeMode: TwoFactorMethod | 'recovery';
+    maskedEmail: string;
+    maskedPhone: string;
+    smsDemoHint: string | null;
+    hasRecoveryCodes: boolean;
+    channel: 'email' | 'phone';
+  } | null>(null);
+  const [twoFaCodeInput, setTwoFaCodeInput] = useState('');
+  const [twoFaSending, setTwoFaSending] = useState(false);
 
   // Login with Code state
   const [loginCodeChannel, setLoginCodeChannel] = useState<'email' | 'phone'>('email');
@@ -289,6 +309,8 @@ export function AuthGate({
       setLoginCodeSent(false);
       setLoginOtpDigits('');
       setLoginPhoneConfirm(null);
+      setPending2fa(null);
+      setTwoFaCodeInput('');
     }
     if (authView !== 'register') {
       setRegOtpStep(false);
@@ -378,6 +400,9 @@ export function AuthGate({
       const result = await passwordLoginOtpApi({
         identifier: normalizedIdentifier,
         password: loginPassword,
+        timezone: getClientTimezone(),
+        deviceModel: getClientDeviceModelHint(),
+        deviceKey: getSecurityDeviceKey(),
       });
 
       if (result.legacyFallback) {
@@ -388,6 +413,40 @@ export function AuthGate({
         const {user, idToken} = await signInWithEmailFirebase(normalizedIdentifier, loginPassword);
         void syncFirebaseAccountApi(idToken, user.displayName || undefined);
         await finalizeAuthenticatedUser(user, idToken, 'email_otp');
+        return;
+      }
+
+      if ('requires2fa' in result && result.requires2fa) {
+        setPending2fa({
+          challengeId: result.challengeId,
+          methods: result.methods,
+          activeMode: result.primaryMethod,
+          maskedEmail: result.maskedEmail,
+          maskedPhone: result.maskedPhone,
+          smsDemoHint: result.smsDemoHint,
+          hasRecoveryCodes: result.hasRecoveryCodes,
+          channel: looksLikeEmail ? 'email' : 'phone',
+        });
+        setTwoFaCodeInput('');
+        if (
+          result.primaryMethod === 'email' &&
+          result.initialOtpCode &&
+          result.emailDestination
+        ) {
+          try {
+            await sendEmailJsOtp({
+              userEmail: result.emailDestination,
+              otpCode: result.initialOtpCode,
+            });
+            setInfoMsg(`2FA verification code sent to ${result.maskedEmail}.`);
+          } catch {
+            setInfoMsg('Enter your 2FA code or tap Resend Email Code below.');
+          }
+        } else if (result.primaryMethod === 'sms' && result.smsDemoHint) {
+          setInfoMsg(`SMS OTP sent to ${result.maskedPhone}. Verification code: ${result.smsDemoHint}`);
+        } else {
+          setInfoMsg('Enter the 6-digit code from your Authenticator App to finish signing in.');
+        }
         return;
       }
 
@@ -404,6 +463,75 @@ export function AuthGate({
       const mapped = mapFirebaseAuthError(err);
       setError(mapped.message);
       if (mapped.needsProviderEnable) setProviderHelp(mapped.needsProviderEnable);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleSendLogin2faCode(channel: 'email' | 'sms') {
+    if (!pending2fa) return;
+    setError(null);
+    setInfoMsg(null);
+    setTwoFaSending(true);
+    try {
+      const res = await sendLogin2faChallengeCodeApi(pending2fa.challengeId, channel);
+      setPending2fa((prev) =>
+        prev
+          ? {
+              ...prev,
+              activeMode: channel,
+              smsDemoHint: channel === 'sms' ? res.otpCode : prev.smsDemoHint,
+            }
+          : null,
+      );
+      if (channel === 'email') {
+        setInfoMsg(`2FA code sent to ${res.maskedDestination}. Check your inbox.`);
+      } else {
+        setInfoMsg(`SMS 2FA code sent to ${res.maskedDestination}. Code: ${res.otpCode}`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to send 2FA verification code.');
+    } finally {
+      setTwoFaSending(false);
+    }
+  }
+
+  async function handleVerifyLogin2fa(e: FormEvent) {
+    e.preventDefault();
+    if (!pending2fa) return;
+    setError(null);
+
+    const trimmed = twoFaCodeInput.trim();
+    if (!trimmed) {
+      setError(
+        pending2fa.activeMode === 'recovery'
+          ? 'Enter one of your 10-character backup recovery codes.'
+          : 'Enter the 6-digit 2FA verification code.',
+      );
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const verified = await verifyLogin2faChallengeApi({
+        challengeId: pending2fa.challengeId,
+        mode: pending2fa.activeMode,
+        code: trimmed,
+      });
+      const {user, idToken} = await signInWithEmailFirebase(
+        verified.firebaseEmail,
+        verified.firebaseSecret,
+      );
+      const loginChannel = pending2fa.channel;
+      setPending2fa(null);
+      setTwoFaCodeInput('');
+      await finalizeAuthenticatedUser(
+        user,
+        idToken,
+        loginChannel === 'phone' ? 'phone_otp' : 'email_otp',
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Invalid 2FA verification code.');
     } finally {
       setLoading(false);
     }
@@ -1322,7 +1450,143 @@ export function AuthGate({
                     </div>
                   )}
 
-                  {loginMode === 'password' ? (
+                  {pending2fa ? (
+                    <form onSubmit={handleVerifyLogin2fa} className="space-y-4">
+                      <div className="p-3.5 rounded-xl bg-[#ECFDF5] dark:bg-[#052E16]/50 border border-[#A7F3D0] dark:border-[#166534] flex items-start gap-2.5">
+                        <ShieldCheck className="w-5 h-5 text-[#16A34A] dark:text-[#4ADE80] shrink-0 mt-0.5" />
+                        <div className="space-y-0.5">
+                          <p className="text-sm font-semibold text-[#065F46] dark:text-[#A7F3D0]">
+                            Two-Factor Verification Required
+                          </p>
+                          <p className="text-xs text-[#047857] dark:text-[#86EFAC]">
+                            Confirm your identity with your 2FA method or a backup recovery code.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        {pending2fa.methods.map((method) => (
+                          <button
+                            key={method}
+                            type="button"
+                            onClick={() => {
+                              setError(null);
+                              setTwoFaCodeInput('');
+                              setPending2fa((prev) =>
+                                prev ? {...prev, activeMode: method} : null,
+                              );
+                            }}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                              pending2fa.activeMode === method
+                                ? 'bg-[#16A34A] text-white'
+                                : 'bg-[#F1F5F9] dark:bg-[#232732] text-[#334155] dark:text-[#CBD5E1]'
+                            }`}
+                          >
+                            {method === 'authenticator'
+                              ? 'Authenticator App'
+                              : method === 'sms'
+                                ? 'SMS OTP'
+                                : 'Email OTP'}
+                          </button>
+                        ))}
+                        {pending2fa.hasRecoveryCodes && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setError(null);
+                              setTwoFaCodeInput('');
+                              setPending2fa((prev) =>
+                                prev ? {...prev, activeMode: 'recovery'} : null,
+                              );
+                            }}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                              pending2fa.activeMode === 'recovery'
+                                ? 'bg-[#0F172A] dark:bg-[#2563EB] text-white'
+                                : 'bg-[#F1F5F9] dark:bg-[#232732] text-[#334155] dark:text-[#CBD5E1]'
+                            }`}
+                          >
+                            Recovery Code
+                          </button>
+                        )}
+                      </div>
+
+                      {(pending2fa.activeMode === 'email' || pending2fa.activeMode === 'sms') && (
+                        <div className="flex items-center justify-between gap-2 text-xs text-[#64748B] dark:text-[#94A3B8]">
+                          <span>
+                            {pending2fa.activeMode === 'email'
+                              ? `Destination: ${pending2fa.maskedEmail || 'Registered email'}`
+                              : `Destination: ${pending2fa.maskedPhone || 'Registered phone'}`}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={twoFaSending}
+                            onClick={() =>
+                              handleSendLogin2faCode(
+                                pending2fa.activeMode === 'sms' ? 'sms' : 'email',
+                              )
+                            }
+                            className="font-semibold text-[#1877F2] dark:text-[#60A5FA] hover:underline disabled:opacity-50 cursor-pointer"
+                          >
+                            {twoFaSending ? 'Sending...' : 'Send / Resend Code'}
+                          </button>
+                        </div>
+                      )}
+
+                      <div>
+                        <label
+                          htmlFor="login-2fa-code"
+                          className="block text-sm font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5"
+                        >
+                          {pending2fa.activeMode === 'recovery'
+                            ? 'Backup Recovery Code (e.g. ABCD-EFGH)'
+                            : pending2fa.activeMode === 'authenticator'
+                              ? '6-Digit Authenticator Code'
+                              : pending2fa.activeMode === 'sms'
+                                ? '6-Digit SMS Code'
+                                : '6-Digit Email Code'}
+                        </label>
+                        <input
+                          id="login-2fa-code"
+                          type="text"
+                          autoFocus
+                          required
+                          value={twoFaCodeInput}
+                          onChange={(e) => setTwoFaCodeInput(e.target.value)}
+                          placeholder={
+                            pending2fa.activeMode === 'recovery' ? 'XXXX-XXXX' : '123456'
+                          }
+                          className="w-full h-11 px-3.5 rounded-xl bg-[#F8FAFC] dark:bg-[#0E1014] border border-[#CBD5E1] dark:border-[#2D3342] text-sm font-mono tracking-widest text-center text-[#0F172A] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#16A34A]"
+                        />
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPending2fa(null);
+                            setTwoFaCodeInput('');
+                            setError(null);
+                            setInfoMsg(null);
+                          }}
+                          className="h-11 px-4 rounded-xl bg-[#F1F5F9] dark:bg-[#232732] hover:bg-[#E2E8F0] dark:hover:bg-[#2D3342] text-sm font-semibold text-[#0F172A] dark:text-white cursor-pointer"
+                        >
+                          Back
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={loading}
+                          className="flex-1 h-11 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60 transition-colors cursor-pointer"
+                        >
+                          {loading ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : (
+                            <ShieldCheck className="w-4 h-4" />
+                          )}
+                          <span>{loading ? 'Verifying...' : 'Verify & Sign In'}</span>
+                        </button>
+                      </div>
+                    </form>
+                  ) : loginMode === 'password' ? (
                     <form onSubmit={handlePasswordLogin} className="space-y-4">
                       <div>
                         <label

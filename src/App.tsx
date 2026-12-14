@@ -12,10 +12,12 @@ import {
   Search,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   Sun,
   Users,
   X,
 } from 'lucide-react';
+import {AppLockOverlay} from './components/AppLockOverlay';
 import {AuthGate} from './components/AuthGate';
 import {CallOverlay} from './components/CallOverlay';
 import type {OutgoingChatPayload} from './components/ChatInputBar';
@@ -44,8 +46,11 @@ import {PostCard} from './components/PostCard';
 import {PostComposer} from './components/PostComposer';
 import {ProfileView} from './components/ProfileView';
 import {SearchPageView} from './components/SearchPageView';
+import {SecurityCenterView} from './components/SecurityCenterView';
 import {SettingsView} from './components/SettingsView';
 import {StoriesBar} from './components/StoriesSection';
+import {VerificationCenterView} from './components/VerificationCenterView';
+import {useVerifiedUsers, VerifiedBadge, VerifiedUsersProvider} from './components/VerifiedBadge';
 import {saveAccountToVault} from './lib/accountVault';
 import {requestCallNotificationPermission, subscribeIncomingCalls} from './lib/callService';
 import {
@@ -94,6 +99,15 @@ import {
 } from './lib/groupService';
 import {getAppStrings} from './lib/i18n';
 import {subscribePagesPermanent} from './lib/pageService';
+import {
+  checkInSecuritySessionApi,
+  resetSecuritySessionId,
+  type TriggeredLoginAlert,
+} from './lib/securityCenterApi';
+import {
+  fetchMyVerificationStatusApi,
+  markVerificationNotificationsReadApi,
+} from './lib/verificationApi';
 import type {
   AppView,
   AuthView,
@@ -106,11 +120,13 @@ import type {
   ConversationSummary,
   FirestoreUserSettings,
   GroupCallDoc,
+  MyVerificationStatus,
   NetworkData,
   NotificationItem,
   PostItem,
   PresenceRecord,
   ReactionType,
+  SecurityCenterOverview,
   SettingsSection,
   SocialPageDoc,
   UserProfile,
@@ -133,6 +149,8 @@ function parseLocation() {
   else if (path === '/notifications') appView = 'notifications';
   else if (path === '/menu') appView = 'menu';
   else if (path === '/settings') appView = 'settings';
+  else if (path === '/security-center') appView = 'security-center';
+  else if (path === '/verification') appView = 'verification';
   else if (path === '/dashboard') appView = 'dashboard';
   else if (path === '/groups') appView = 'groups';
   else if (path === '/marketplace') appView = 'marketplace';
@@ -172,7 +190,8 @@ function parseLocation() {
   };
 }
 
-export default function App() {
+function AppShell() {
+  const {isVerified, refreshBadges} = useVerifiedUsers();
   const initialLoc = parseLocation();
 
   // Theme & persisted Firestore user settings state
@@ -208,6 +227,16 @@ export default function App() {
   const [activePageId, setActivePageId] = useState<string | null>(initialLoc.pageId);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('account');
   const [globalError, setGlobalError] = useState<string | null>(null);
+  const [securityOverview, setSecurityOverview] = useState<SecurityCenterOverview | null>(null);
+  const [myVerificationStatus, setMyVerificationStatus] = useState<MyVerificationStatus | null>(
+    null,
+  );
+  const [verificationInitialTab, setVerificationInitialTab] = useState<'request' | 'admin'>(
+    'request',
+  );
+  const [appLocked, setAppLocked] = useState(false);
+  const [liveSecurityAlert, setLiveSecurityAlert] = useState<TriggeredLoginAlert | null>(null);
+  const appUnlockedUidRef = useRef<string | null>(null);
 
   // Permanent Cloud Firestore live state (ZERO mock/demo data)
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
@@ -421,6 +450,72 @@ export default function App() {
       unsubAuth?.();
     };
   }, []);
+
+  // 1b. BANK-LEVEL SECURITY CENTER SESSION CHECK-IN, REMOTE LOGOUT DETECTION & APP LOCK ON OPEN
+  useEffect(() => {
+    const myUid = currentUser?.uid;
+    if (!myUid) {
+      setSecurityOverview(null);
+      setAppLocked(false);
+      setLiveSecurityAlert(null);
+      appUnlockedUidRef.current = null;
+      return;
+    }
+
+    let active = true;
+    const performCheckIn = async (isInitialOpen: boolean) => {
+      try {
+        const res = await checkInSecuritySessionApi();
+        if (!active) return;
+
+        if (res.sessionRevoked) {
+          resetSecuritySessionId();
+          appUnlockedUidRef.current = null;
+          setAppLocked(false);
+          setSecurityOverview(null);
+          await signOutFirebase().catch(() => {});
+          setCurrentUser(null);
+          window.history.replaceState({}, '', '/login');
+          setAuthView('login');
+          setGlobalError(
+            res.reason || 'This device was signed out remotely from your Security Center.',
+          );
+          return;
+        }
+
+        if (res.overview) {
+          setSecurityOverview(res.overview);
+          if (
+            isInitialOpen &&
+            res.overview.config.appLockEnabled &&
+            res.overview.config.appLockOnOpen &&
+            appUnlockedUidRef.current !== myUid
+          ) {
+            setAppLocked(true);
+          }
+        }
+
+        if (res.triggeredAlerts && res.triggeredAlerts.length > 0) {
+          setLiveSecurityAlert(res.triggeredAlerts[0]);
+        }
+      } catch {
+        // Non-fatal if offline or backend momentarily restarting
+      }
+    };
+
+    void performCheckIn(true);
+
+    const handleVisibility = () => {
+      if (!document.hidden) {
+        void performCheckIn(false);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [currentUser?.uid]);
 
   // Ask for Microphone permission silently once on app open (never shows a red error bar if denied!)
   useEffect(() => {
@@ -693,6 +788,30 @@ export default function App() {
     };
   }, [currentUser?.uid]);
 
+  // 3a-bis. Load persistent Blue Verification status & notifications from backend SQLite
+  const refreshMyVerificationStatus = useCallback(async () => {
+    if (!currentUserRef.current?.uid) {
+      setMyVerificationStatus(null);
+      return;
+    }
+    try {
+      const st = await fetchMyVerificationStatusApi();
+      setMyVerificationStatus(st);
+    } catch {
+      // Ignore transient network error
+    }
+  }, []);
+
+  useEffect(() => {
+    const myUid = currentUser?.uid;
+    if (!myUid) {
+      setMyVerificationStatus(null);
+      return;
+    }
+    void refreshMyVerificationStatus();
+    void refreshBadges();
+  }, [currentUser?.uid, refreshMyVerificationStatus, refreshBadges]);
+
   // 3b. REAL-TIME FIRESTORE SUBSCRIPTION: Friends & Follows Network
   useEffect(() => {
     const myUid = currentUser?.uid;
@@ -866,9 +985,9 @@ export default function App() {
       }));
   }, [posts, savedPostDocIds, hiddenUserUids, currentUser?.uid, friendUidSet]);
 
-  // Real-time Notifications filtered by user's persisted Notification Preferences
+  // Real-time Notifications filtered by user's persisted Notification Preferences + Blue Verification updates
   const visibleNotifications = useMemo(() => {
-    return notifications.filter((n) => {
+    const base = notifications.filter((n) => {
       if (n.type === 'like') return userSettings.notifyLike;
       if (n.type === 'comment') return userSettings.notifyComment;
       if (n.type === 'follow' || n.type === 'friend_request' || n.type === 'friend_accepted') {
@@ -878,8 +997,35 @@ export default function App() {
       if (n.type === 'call') return userSettings.notifyCall;
       return true;
     });
+
+    const verifNotifs: NotificationItem[] = (myVerificationStatus?.notifications || []).map(
+      (vn) => ({
+        id: 900_000_000 + vn.id,
+        user_id: currentUser?.id || 0,
+        actor_id: null,
+        actor_name: null,
+        actor_avatar: null,
+        type:
+          vn.type === 'verification_approved'
+            ? 'verification_approved'
+            : 'verification_rejected',
+        entity_id: null,
+        message: vn.reason ? `${vn.title}: ${vn.message}` : `${vn.title} — ${vn.message}`,
+        read: vn.read,
+        created_at: vn.createdAt,
+      }),
+    );
+
+    if (verifNotifs.length === 0) return base;
+    return [...verifNotifs, ...base].sort((a, b) => {
+      const ta = new Date(a.created_at).getTime() || 0;
+      const tb = new Date(b.created_at).getTime() || 0;
+      return tb - ta;
+    });
   }, [
     notifications,
+    myVerificationStatus?.notifications,
+    currentUser?.id,
     userSettings.notifyLike,
     userSettings.notifyComment,
     userSettings.notifyFollow,
@@ -982,6 +1128,10 @@ export default function App() {
   }
 
   async function handleAddAccount(mode: 'login' | 'register') {
+    resetSecuritySessionId();
+    appUnlockedUidRef.current = null;
+    setAppLocked(false);
+    setSecurityOverview(null);
     await signOutFirebase();
     setCurrentUser(null);
     setPendingVerificationUser(null);
@@ -997,6 +1147,12 @@ export default function App() {
     if (currentUser?.uid) {
       await updatePresencePermanent(currentUser.uid, false).catch(() => {});
     }
+    resetSecuritySessionId();
+    appUnlockedUidRef.current = null;
+    setAppLocked(false);
+    setSecurityOverview(null);
+    setMyVerificationStatus(null);
+    setLiveSecurityAlert(null);
     await signOutFirebase();
     setCurrentUser(null);
     setPendingVerificationUser(null);
@@ -1012,6 +1168,12 @@ export default function App() {
   }
 
   function handleAccountDeleted() {
+    resetSecuritySessionId();
+    appUnlockedUidRef.current = null;
+    setAppLocked(false);
+    setSecurityOverview(null);
+    setMyVerificationStatus(null);
+    setLiveSecurityAlert(null);
     setCurrentUser(null);
     setPendingVerificationUser(null);
     setFloatingChatOpen(false);
@@ -1263,11 +1425,26 @@ export default function App() {
     const unreadIds = visibleNotifications
       .filter((n) => !n.read && n.docId)
       .map((n) => n.docId!);
-    if (unreadIds.length === 0) return;
-    await markAllNotificationsReadPermanent(unreadIds);
+    const hasUnreadVerif = (myVerificationStatus?.notifications || []).some((vn) => !vn.read);
+    if (unreadIds.length > 0) {
+      await markAllNotificationsReadPermanent(unreadIds);
+    }
+    if (hasUnreadVerif) {
+      await markVerificationNotificationsReadApi().catch(() => {});
+      await refreshMyVerificationStatus();
+    }
   }
 
   async function handleNotificationClick(notif: NotificationItem) {
+    if (notif.type === 'verification_approved' || notif.type === 'verification_rejected') {
+      if (!notif.read) {
+        await markVerificationNotificationsReadApi().catch(() => {});
+        void refreshMyVerificationStatus();
+      }
+      setVerificationInitialTab('request');
+      navigateApp('verification');
+      return;
+    }
     if (!notif.read && notif.docId) {
       void markNotificationReadPermanent(notif.docId);
     }
@@ -1440,6 +1617,68 @@ export default function App() {
         />
       )}
 
+      {/* Bank-Grade Biometric / Face ID / PIN App Lock Overlay */}
+      {appLocked && securityOverview && (
+        <AppLockOverlay
+          currentUser={currentUser}
+          hasPin={securityOverview.config.hasPinConfigured}
+          biometricEnabled={securityOverview.config.appLockBiometricEnabled}
+          biometrics={securityOverview.biometrics}
+          onUnlocked={() => {
+            appUnlockedUidRef.current = currentUser.uid || '__unlocked__';
+            setAppLocked(false);
+          }}
+          onSignOut={handleLogout}
+        />
+      )}
+
+      {/* Instant Bank-Level Login Alert Banner (New Device / New Location / New IP) */}
+      {liveSecurityAlert && (
+        <div
+          role="alert"
+          className="fixed top-16 right-4 z-50 w-[92%] max-w-md rounded-2xl bg-[#FEF2F2] dark:bg-[#2A1215] border border-[#FECACA] dark:border-[#991B1B] p-4 shadow-2xl flex items-start gap-3"
+        >
+          <span className="w-9 h-9 rounded-xl bg-[#DC2626] text-white flex items-center justify-center shrink-0">
+            <ShieldAlert className="w-5 h-5" />
+          </span>
+          <div className="flex-1 min-w-0 space-y-1">
+            <p className="text-xs font-bold uppercase tracking-wider text-[#B91C1C] dark:text-[#FCA5A5]">
+              Security Alert · {liveSecurityAlert.title}
+            </p>
+            <p className="text-xs text-[#7F1D1D] dark:text-[#FECACA] leading-relaxed">
+              {liveSecurityAlert.message}
+            </p>
+            <div className="pt-1 flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setLiveSecurityAlert(null);
+                  navigateApp('security-center');
+                }}
+                className="text-xs font-bold text-[#DC2626] dark:text-[#F87171] hover:underline cursor-pointer"
+              >
+                Review in Security Center
+              </button>
+              <button
+                type="button"
+                onClick={() => setLiveSecurityAlert(null)}
+                className="text-xs font-medium text-[#64748B] dark:text-[#94A3B8] hover:underline cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLiveSecurityAlert(null)}
+            aria-label="Dismiss security alert"
+            className="p-1 rounded-lg text-[#B91C1C] dark:text-[#FCA5A5] hover:bg-black/10 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* Real Firestore error banner (never hides failures!) */}
       {globalError && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-lg rounded-2xl bg-[#FEF2F2] dark:bg-[#3B181A] border border-[#FECACA] dark:border-[#7F1D1D] px-4 py-3 text-xs sm:text-sm text-[#B91C1C] dark:text-[#FCA5A5] shadow-xl flex items-start gap-2.5">
@@ -1526,6 +1765,8 @@ export default function App() {
               className={`py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 appView === 'menu' ||
                 appView === 'settings' ||
+                appView === 'security-center' ||
+                appView === 'verification' ||
                 appView === 'dashboard' ||
                 appView === 'groups' ||
                 appView === 'marketplace' ||
@@ -1549,11 +1790,12 @@ export default function App() {
             <button
               type="button"
               onClick={() => navigateApp('profile', currentUser.id)}
-              className="inline-flex items-center gap-2.5 pl-1.5 pr-3 py-1 rounded-full hover:bg-[#F0F2F5] dark:hover:bg-[#2A2D32] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-2 pl-1.5 pr-3 py-1 rounded-full hover:bg-[#F0F2F5] dark:hover:bg-[#2A2D32] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Avatar src={currentUser.avatar_url} name={currentUser.name} size="xs" />
-              <span className="text-sm font-semibold text-[#111827] dark:text-white max-w-[130px] truncate">
-                {currentUser.name}
+              <span className="inline-flex items-center gap-1 text-sm font-semibold text-[#111827] dark:text-white max-w-[140px]">
+                <span className="truncate">{currentUser.name}</span>
+                {isVerified(currentUser.uid, currentUser.id) && <VerifiedBadge size="xs" />}
               </span>
             </button>
           </div>
@@ -1587,11 +1829,14 @@ export default function App() {
                     <Avatar src={currentUser.avatar_url} name={currentUser.name} size="md" />
                   </div>
                   <div className="min-w-0 w-full">
-                    <p className="font-display font-bold text-[15px] text-[#0F172A] dark:text-white truncate group-hover:underline">
-                      {currentUser.name}
+                    <p className="inline-flex items-center gap-1.5 max-w-full font-display font-bold text-[15px] text-[#0F172A] dark:text-white group-hover:underline">
+                      <span className="truncate">{currentUser.name}</span>
+                      {isVerified(currentUser.uid, currentUser.id) && <VerifiedBadge size="sm" />}
                     </p>
                     <p className="text-xs text-[#64748B] dark:text-[#94A3B8] truncate">
-                      {currentUser.work || 'View & edit profile'}
+                      {isVerified(currentUser.uid, currentUser.id)
+                        ? 'Verified Account'
+                        : currentUser.work || 'View & edit profile'}
                     </p>
                   </div>
                 </button>
@@ -1638,6 +1883,67 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
+                  setVerificationInitialTab('request');
+                  navigateApp('verification');
+                }}
+                className={`w-full px-3 py-2.5 rounded-xl flex items-center justify-between gap-2 text-sm font-medium transition-colors cursor-pointer ${
+                  appView === 'verification'
+                    ? 'bg-[#EFF6FF] dark:bg-[#1E3A8A]/45 text-[#1877F2] dark:text-[#60A5FA] font-semibold'
+                    : 'text-[#374151] dark:text-[#D1D5DB] hover:bg-[#F0F2F5] dark:hover:bg-[#24262B]'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2.5 min-w-0">
+                  <VerifiedBadge size="sm" />
+                  <span className="truncate">Blue Verification</span>
+                </span>
+                {isVerified(currentUser.uid, currentUser.id) ? (
+                  <span className="text-[11px] font-bold text-[#1877F2] dark:text-[#60A5FA] shrink-0">
+                    Verified
+                  </span>
+                ) : myVerificationStatus?.isAdmin ? (
+                  <span className="text-[11px] font-bold text-[#1877F2] dark:text-[#60A5FA] shrink-0">
+                    Admin
+                  </span>
+                ) : null}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => navigateApp('security-center')}
+                className={`w-full px-3 py-2.5 rounded-xl flex items-center justify-between gap-2 text-sm font-medium transition-colors cursor-pointer ${
+                  appView === 'security-center'
+                    ? 'bg-[#ECFDF5] dark:bg-[#052E16]/60 text-[#15803D] dark:text-[#4ADE80] font-semibold'
+                    : 'text-[#374151] dark:text-[#D1D5DB] hover:bg-[#F0F2F5] dark:hover:bg-[#24262B]'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2.5 min-w-0">
+                  <ShieldCheck
+                    className={`w-4 h-4 shrink-0 ${
+                      securityOverview && securityOverview.score < 50
+                        ? 'text-[#DC2626] dark:text-[#F87171]'
+                        : 'text-[#16A34A] dark:text-[#4ADE80]'
+                    }`}
+                  />
+                  <span className="truncate">Security Center</span>
+                </span>
+                {securityOverview && (
+                  <span
+                    className={`text-xs font-bold tabular-nums shrink-0 ${
+                      securityOverview.score >= 80
+                        ? 'text-[#16A34A] dark:text-[#4ADE80]'
+                        : securityOverview.score >= 50
+                          ? 'text-[#D97706] dark:text-[#FBBF24]'
+                          : 'text-[#DC2626] dark:text-[#F87171]'
+                    }`}
+                  >
+                    {securityOverview.score}%
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
                   setSettingsSection('account');
                   navigateApp('settings');
                 }}
@@ -1676,14 +1982,16 @@ export default function App() {
           {/* CENTER VIEWPORT */}
           <main
             className={`flex-1 min-w-0 ${
-              appView === 'settings'
-                ? 'max-w-[920px]'
-                : appView === 'profile' ||
-                    appView === 'messages' ||
-                    appView === 'groups' ||
-                    appView === 'pages'
-                  ? 'max-w-[820px]'
-                  : 'max-w-[660px]'
+              appView === 'security-center' || appView === 'verification'
+                ? 'max-w-[980px]'
+                : appView === 'settings'
+                  ? 'max-w-[920px]'
+                  : appView === 'profile' ||
+                      appView === 'messages' ||
+                      appView === 'groups' ||
+                      appView === 'pages'
+                    ? 'max-w-[820px]'
+                    : 'max-w-[660px]'
             }`}
           >
             {/* Mobile quick theme & sign-out strip when viewing Profile */}
@@ -1999,9 +2307,14 @@ export default function App() {
               <MenuView
                 currentUser={currentUser}
                 theme={theme}
+                securityScore={securityOverview?.score ?? null}
                 onToggleTheme={toggleTheme}
                 onNavigate={navigateApp}
                 onSwitchedAccount={(switchedUser) => {
+                  resetSecuritySessionId();
+                  appUnlockedUidRef.current = null;
+                  setAppLocked(false);
+                  setSecurityOverview(null);
                   setCurrentUser(switchedUser);
                   setFloatingChatOpen(false);
                   setActiveChatPeer(null);
@@ -2031,8 +2344,37 @@ export default function App() {
                 onUserUpdated={handleUserUpdated}
                 onBackToMenu={() => navigateApp('menu')}
                 onOpenProfile={() => navigateApp('profile', currentUser.id)}
+                onOpenSecurityCenter={() => navigateApp('security-center')}
+                securityScore={securityOverview?.score ?? null}
+                verificationStatus={myVerificationStatus}
+                onOpenVerification={(tab) => {
+                  setVerificationInitialTab(tab || 'request');
+                  navigateApp('verification');
+                }}
+                onVerificationUpdated={refreshMyVerificationStatus}
                 onLogout={handleLogout}
                 onAccountDeleted={handleAccountDeleted}
+              />
+            )}
+
+            {/* FACEBOOK-STYLE BLUE VERIFICATION CENTER & ADMIN PANEL */}
+            {appView === 'verification' && (
+              <VerificationCenterView
+                currentUser={currentUser}
+                initialTab={verificationInitialTab}
+                onBack={() => navigateApp('menu')}
+                onStatusChanged={(next) => setMyVerificationStatus(next)}
+              />
+            )}
+
+            {/* ULTRA PROFESSIONAL BANK-LEVEL SECURITY CENTER */}
+            {appView === 'security-center' && (
+              <SecurityCenterView
+                currentUser={currentUser}
+                onBack={() => navigateApp('menu')}
+                onLockNow={() => setAppLocked(true)}
+                onForceSignOut={handleLogout}
+                onOverviewChange={(next) => setSecurityOverview(next)}
               />
             )}
 
@@ -2164,7 +2506,11 @@ export default function App() {
           </main>
 
           {/* RIGHT REAL-TIME CHAT & NOTIFICATIONS RAIL (Desktop) */}
-          {appView !== 'messages' && appView !== 'groups' && appView !== 'settings' && (
+          {appView !== 'messages' &&
+            appView !== 'groups' &&
+            appView !== 'settings' &&
+            appView !== 'security-center' &&
+            appView !== 'verification' && (
             <aside className="hidden xl:block w-[300px] shrink-0 sticky top-[5.25rem]">
               <RightRailPanel
                 conversations={filteredConversations}
@@ -2273,7 +2619,10 @@ export default function App() {
           type="button"
           onClick={() => navigateApp('menu')}
           className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer ${
-            appView === 'menu' || appView === 'settings'
+            appView === 'menu' ||
+            appView === 'settings' ||
+            appView === 'security-center' ||
+            appView === 'verification'
               ? 'text-[#1877F2] dark:text-[#60A5FA]'
               : 'text-[#65676B] dark:text-[#9CA3AF]'
           }`}
@@ -2283,5 +2632,13 @@ export default function App() {
         </button>
       </nav>
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <VerifiedUsersProvider>
+      <AppShell />
+    </VerifiedUsersProvider>
   );
 }

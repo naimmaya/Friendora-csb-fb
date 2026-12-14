@@ -33,6 +33,7 @@ import {ChatMessageBubble, type UnifiedBubbleMessage} from './ChatMessageBubble'
 import {ForwardMediaModal} from './ForwardMediaModal';
 import {CreateGroupModal, GroupChatWindow} from './GroupChatComponents';
 import {Avatar} from './MediaImage';
+import {useVerifiedUsers, VerifiedBadge} from './VerifiedBadge';
 
 interface RightRailProps {
   conversations: ConversationSummary[];
@@ -51,6 +52,7 @@ export function RightRailPanel({
   onMarkAllRead,
   onNotificationClick,
 }: RightRailProps) {
+  const {isVerified} = useVerifiedUsers();
   const [panelTab, setPanelTab] = useState<'chats' | 'notifications'>('chats');
   const onlineSet = new Set(onlineUserIds);
   const unreadNotifCount = notifications.filter((n) => !n.read).length;
@@ -108,8 +110,9 @@ export function RightRailPanel({
                 />
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-semibold text-[#0F172A] dark:text-[#F1F5F9] truncate">
-                      {conv.user.name}
+                    <span className="inline-flex items-center gap-1 min-w-0 text-sm font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
+                      <span className="truncate">{conv.user.name}</span>
+                      {isVerified(conv.user.uid, conv.user.id) && <VerifiedBadge size="xs" />}
                     </span>
                     {conv.last_message_at && (
                       <span className="text-[11px] text-[#64748B] dark:text-[#94A3B8] tabular-nums shrink-0">
@@ -170,6 +173,14 @@ export function RightRailPanel({
                 >
                   {notif.actor_name ? (
                     <Avatar src={notif.actor_avatar} name={notif.actor_name} size="sm" />
+                  ) : notif.type === 'verification_approved' ? (
+                    <div className="w-9 h-9 rounded-full bg-[#EFF6FF] dark:bg-[#1E3A8A]/40 flex items-center justify-center shrink-0">
+                      <VerifiedBadge size="md" />
+                    </div>
+                  ) : notif.type === 'verification_rejected' ? (
+                    <div className="w-9 h-9 rounded-full bg-[#FEF2F2] dark:bg-[#3B181A] text-[#DC2626] dark:text-[#F87171] flex items-center justify-center shrink-0">
+                      <AlertCircle className="w-4 h-4" />
+                    </div>
                   ) : (
                     <div className="w-9 h-9 rounded-full bg-[#1877F2]/12 text-[#1877F2] dark:text-[#60A5FA] flex items-center justify-center shrink-0">
                       <Bell className="w-4 h-4" />
@@ -230,6 +241,7 @@ export function ChatConversationWindow({
   messageBlockReason = null,
   callBlockReason = null,
 }: ChatWindowProps) {
+  const {isVerified} = useVerifiedUsers();
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const [forwardingMessage, setForwardingMessage] = useState<UnifiedBubbleMessage | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -273,8 +285,9 @@ export function ChatConversationWindow({
         >
           <Avatar src={peer.avatar_url} name={peer.name} size="sm" online={isPeerOnline} />
           <div className="min-w-0">
-            <span className="font-display font-semibold text-sm text-[#0F172A] dark:text-white truncate block hover:underline">
-              {peer.name}
+            <span className="inline-flex items-center gap-1 max-w-full font-display font-semibold text-sm text-[#0F172A] dark:text-white hover:underline">
+              <span className="truncate">{peer.name}</span>
+              {isVerified(peer.uid, peer.id) && <VerifiedBadge size="xs" />}
             </span>
             <span
               className={`text-[11px] block truncate ${
@@ -349,8 +362,9 @@ export function ChatConversationWindow({
         {messages.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center px-6">
             <Avatar src={peer.avatar_url} name={peer.name} size="lg" />
-            <p className="font-display font-semibold text-sm text-[#0F172A] dark:text-white mt-3">
-              {peer.name}
+            <p className="inline-flex items-center gap-1.5 font-display font-semibold text-sm text-[#0F172A] dark:text-white mt-3">
+              <span>{peer.name}</span>
+              {isVerified(peer.uid, peer.id) && <VerifiedBadge size="xs" />}
             </p>
             <p className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-1">
               Send text, emoji, photo, video, voice note, document, location, or start a call.
@@ -478,6 +492,7 @@ export function MessagesPage({
   onJoinGroupCall,
   initialListMode,
 }: MessagesPageProps) {
+  const {isVerified} = useVerifiedUsers();
   const [listMode, setListMode] = useState<'direct' | 'groups'>(
     initialListMode || (activeGroupId ? 'groups' : 'direct'),
   );
@@ -608,8 +623,9 @@ export function MessagesPage({
                       />
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-sm font-semibold text-[#0F172A] dark:text-white truncate">
-                            {conv.user.name}
+                          <span className="inline-flex items-center gap-1 min-w-0 text-sm font-semibold text-[#0F172A] dark:text-white">
+                            <span className="truncate">{conv.user.name}</span>
+                            {isVerified(conv.user.uid, conv.user.id) && <VerifiedBadge size="xs" />}
                           </span>
                           {conv.last_message_at && (
                             <span className="text-[11px] text-[#64748B] dark:text-[#94A3B8] tabular-nums shrink-0">
@@ -864,6 +880,10 @@ export function NotificationsPage({
       case 'friend_accepted':
       case 'follow':
         return <UserPlus className="w-4 h-4 text-[#16A34A]" />;
+      case 'verification_approved':
+        return <VerifiedBadge size="md" />;
+      case 'verification_rejected':
+        return <AlertCircle className="w-4 h-4 text-[#DC2626]" />;
       default:
         return <Bell className="w-4 h-4 text-[#1877F2]" />;
     }

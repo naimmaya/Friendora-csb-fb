@@ -122,7 +122,9 @@ export interface NotificationItem {
     | 'follow'
     | 'message'
     | 'call'
-    | 'welcome';
+    | 'welcome'
+    | 'verification_approved'
+    | 'verification_rejected';
   entity_id: number | null;
   message: string;
   read: boolean;
@@ -464,6 +466,8 @@ export type AppView =
   | 'notifications'
   | 'menu'
   | 'settings'
+  | 'security-center'
+  | 'verification'
   | 'dashboard'
   | 'groups'
   | 'marketplace'
@@ -474,6 +478,229 @@ export type AppView =
   | 'birthdays'
   | 'reels'
   | 'activity';
+
+export type TwoFactorMethod = 'authenticator' | 'sms' | 'email';
+
+export interface SecurityChecklistItem {
+  id: string;
+  title: string;
+  description: string;
+  points: number;
+  earned: number;
+  completed: boolean;
+  tab: string;
+  actionLabel: string;
+}
+
+export interface SecurityCenterConfig {
+  twoFaEnabled: boolean;
+  twoFaPrimary: TwoFactorMethod;
+  totpEnabled: boolean;
+  sms2faEnabled: boolean;
+  sms2faPhone: string;
+  email2faEnabled: boolean;
+  email2faAddress: string;
+  alertNewDevice: boolean;
+  alertNewLocation: boolean;
+  alertNewIp: boolean;
+  alertInApp: boolean;
+  alertEmail: boolean;
+  alertPush: boolean;
+  forceStrongPassword: boolean;
+  passwordChangedAt: string;
+  autoLockFailedAttempts: boolean;
+  failedPasswordAttempts: number;
+  isAccountLocked: boolean;
+  accountLockedUntil: string | null;
+  blockUnknownLocation: boolean;
+  appLockEnabled: boolean;
+  appLockOnOpen: boolean;
+  hasPinConfigured: boolean;
+  appLockBiometricEnabled: boolean;
+  appLockTimeoutMin: number;
+  blockProfileScreenshot: boolean;
+  blockPhotoDownload: boolean;
+}
+
+export interface SecuritySessionItem {
+  sessionId: string;
+  deviceKey: string;
+  deviceName: string;
+  deviceModel: string;
+  browser: string;
+  os: string;
+  ipAddress: string;
+  location: string;
+  lastActiveAt: string;
+  createdAt: string;
+  isCurrent: boolean;
+  isTrusted: boolean;
+}
+
+export interface TrustedDeviceItem {
+  id: number;
+  deviceKey: string;
+  deviceName: string;
+  deviceModel: string;
+  os: string;
+  browser: string;
+  ipAddress: string;
+  location: string;
+  trustedAt: string;
+  isCurrent: boolean;
+}
+
+export interface TrustedLocationItem {
+  id: number;
+  label: string;
+  locationName: string;
+  ipPrefix: string;
+  latitude: number | null;
+  longitude: number | null;
+  createdAt: string;
+}
+
+export interface BiometricCredentialItem {
+  id: number;
+  credentialId: string;
+  label: string;
+  deviceType: 'fingerprint' | 'face_id' | 'passkey';
+  createdAt: string;
+  lastUsedAt: string;
+}
+
+export interface SecurityAlertItem {
+  id: number;
+  severity: 'info' | 'warning' | 'critical';
+  category: string;
+  title: string;
+  message: string;
+  deviceName: string;
+  ipAddress: string;
+  location: string;
+  read: boolean;
+  resolved: boolean;
+  createdAt: string;
+}
+
+export interface SecurityHistoryLogItem {
+  id: number;
+  eventType: string;
+  category: 'login' | 'alert' | '2fa' | 'password' | 'device' | 'privacy';
+  severity: 'safe' | 'warning' | 'critical';
+  title: string;
+  details: string;
+  deviceName: string;
+  ipAddress: string;
+  location: string;
+  createdAt: string;
+}
+
+export interface SecurityCenterOverview {
+  score: number;
+  riskLevel: 'safe' | 'moderate' | 'risk';
+  gradeLabel: string;
+  checklist: SecurityChecklistItem[];
+  remainingCount: number;
+  config: SecurityCenterConfig;
+  recoveryCodes: {
+    total: number;
+    remaining: number;
+  };
+  sessions: SecuritySessionItem[];
+  trustedDevices: TrustedDeviceItem[];
+  trustedLocations: TrustedLocationItem[];
+  biometrics: BiometricCredentialItem[];
+  alerts: SecurityAlertItem[];
+  unreadAlertsCount: number;
+  history: SecurityHistoryLogItem[];
+  currentClient: {
+    deviceKey: string;
+    deviceName: string;
+    deviceModel: string;
+    browser: string;
+    os: string;
+    ipAddress: string;
+    ipPrefix: string;
+    location: string;
+  } | null;
+}
+
+export interface ProfileLockState {
+  blockProfileScreenshot: boolean;
+  blockPhotoDownload: boolean;
+}
+
+export type VerificationCategory = 'Public Figure' | 'Creator' | 'Business';
+
+export interface VerifiedBadgeInfo {
+  uid: string;
+  numericId: number;
+  fullName?: string;
+  category: string;
+  isOwnerVerified: boolean;
+  verifiedAt: string;
+}
+
+export interface VerificationRequestItem {
+  id: number;
+  uid: string;
+  numericId: number;
+  applicantEmail: string;
+  applicantAvatar: string;
+  fullName: string;
+  category: VerificationCategory;
+  idDocFile: string;
+  selfieDocFile: string;
+  reason: string;
+  status: 'pending' | 'approved' | 'rejected';
+  rejectionReason: string;
+  reviewedByEmail: string;
+  reviewedAt: string | null;
+  reapplyAfter: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VerificationNotificationItem {
+  id: number;
+  type: 'verification_approved' | 'verification_rejected' | 'verification_revoked' | string;
+  title: string;
+  message: string;
+  reason: string;
+  read: boolean;
+  createdAt: string;
+}
+
+export interface MyVerificationStatus {
+  isVerified: boolean;
+  badge: VerifiedBadgeInfo | null;
+  isAdmin: boolean;
+  canClaimOwner: boolean;
+  pendingAdminCount: number;
+  latestRequest: VerificationRequestItem | null;
+  cooldownActive: boolean;
+  cooldownDaysLeft: number;
+  reapplyAfter: string | null;
+  notifications: VerificationNotificationItem[];
+  unreadNotificationsCount: number;
+}
+
+export interface AdminVerificationOverview {
+  requests: VerificationRequestItem[];
+  counts: {
+    pending: number;
+    approved: number;
+    rejected: number;
+    totalVerified: number;
+  };
+  verifiedAccounts: Array<
+    VerifiedBadgeInfo & {
+      verifiedByEmail: string;
+    }
+  >;
+}
+
 export type AuthView = 'login' | 'register' | 'forgot-password' | 'reset-password';
 
 export type StoryMediaType = 'image' | 'video' | 'text';

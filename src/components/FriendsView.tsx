@@ -20,6 +20,7 @@ import {
 } from '../lib/firestoreStore';
 import type {CallType, NetworkData, UserProfile} from '../types';
 import {Avatar} from './MediaImage';
+import {useVerifiedUsers, VerifiedBadge} from './VerifiedBadge';
 
 interface FriendsViewProps {
   currentUser: UserProfile;
@@ -40,6 +41,7 @@ export function FriendsView({
   onOpenChat,
   onStartCall,
 }: FriendsViewProps) {
+  const {isVerified} = useVerifiedUsers();
   const [tab, setTab] = useState<'requests' | 'friends' | 'discover'>(
     network.incomingRequests.length > 0 ? 'requests' : 'discover',
   );
@@ -205,9 +207,10 @@ export function FriendsView({
                       <button
                         type="button"
                         onClick={() => onOpenProfile(reqUser.id)}
-                        className="font-display font-semibold text-base text-[#111827] dark:text-white hover:underline truncate block cursor-pointer"
+                        className="inline-flex items-center gap-1.5 max-w-full font-display font-semibold text-base text-[#111827] dark:text-white hover:underline cursor-pointer"
                       >
-                        {reqUser.name}
+                        <span className="truncate">{reqUser.name}</span>
+                        {isVerified(reqUser.uid, reqUser.id) && <VerifiedBadge size="sm" />}
                       </button>
                       <p className="text-xs text-[#65676B] dark:text-[#9CA3AF] truncate">
                         {reqUser.work || reqUser.bio || 'Verve member'} ·{' '}
@@ -262,9 +265,10 @@ export function FriendsView({
                       <button
                         type="button"
                         onClick={() => onOpenProfile(u.id)}
-                        className="font-display font-semibold text-sm text-[#111827] dark:text-white hover:underline truncate block cursor-pointer"
+                        className="inline-flex items-center gap-1 max-w-full font-display font-semibold text-sm text-[#111827] dark:text-white hover:underline cursor-pointer"
                       >
-                        {u.name}
+                        <span className="truncate">{u.name}</span>
+                        {isVerified(u.uid, u.id) && <VerifiedBadge size="xs" />}
                       </button>
                       <p className="text-xs text-[#65676B] dark:text-[#9CA3AF]">
                         Sent {formatRelativeTime(u.requested_at)}
@@ -326,9 +330,10 @@ export function FriendsView({
                     <button
                       type="button"
                       onClick={() => onOpenProfile(friend.id)}
-                      className="font-display font-semibold text-base text-[#111827] dark:text-white hover:underline truncate block cursor-pointer"
+                      className="inline-flex items-center gap-1.5 max-w-full font-display font-semibold text-base text-[#111827] dark:text-white hover:underline cursor-pointer"
                     >
-                      {friend.name}
+                      <span className="truncate">{friend.name}</span>
+                      {isVerified(friend.uid, friend.id) && <VerifiedBadge size="sm" />}
                     </button>
                     <p className="text-xs text-[#65676B] dark:text-[#9CA3AF] truncate">
                       {friend.work || friend.location || friend.bio || 'Connected on Verve'}
@@ -415,9 +420,10 @@ export function FriendsView({
                       <button
                         type="button"
                         onClick={() => onOpenProfile(person.id)}
-                        className="font-display font-semibold text-base text-[#111827] dark:text-white hover:underline truncate block cursor-pointer"
+                        className="inline-flex items-center gap-1.5 max-w-full font-display font-semibold text-base text-[#111827] dark:text-white hover:underline cursor-pointer"
                       >
-                        {person.name}
+                        <span className="truncate">{person.name}</span>
+                        {isVerified(person.uid, person.id) && <VerifiedBadge size="sm" />}
                       </button>
                       {person.work && (
                         <p className="text-xs text-[#65676B] dark:text-[#9CA3AF] truncate mt-0.5">

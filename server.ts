@@ -9,6 +9,8 @@ import dotenv from 'dotenv';
 import express from 'express';
 import type {NextFunction, Request, Response} from 'express';
 import {WebSocket, WebSocketServer} from 'ws';
+import {evaluatePasswordStrength, initSecurityCenter} from './serverSecurityCenter';
+import {initVerificationSystem} from './serverVerification';
 
 dotenv.config();
 
@@ -743,6 +745,30 @@ cleanupLegacySeededDemoData();
 // Express setup
 const app = express();
 app.use(express.json({limit: '35mb'}));
+
+const securityCenter = initSecurityCenter({
+  db,
+  app,
+  verifyFirebaseIdToken,
+  hashPassword,
+  verifyPassword,
+  createSession,
+});
+
+const verificationSystem = initVerificationSystem({
+  db,
+  app,
+  dataDir,
+  verifyFirebaseIdToken: async (idToken: string) => {
+    const fb = await verifyFirebaseIdToken(idToken);
+    if (!fb) return null;
+    return {
+      uid: fb.uid,
+      email: fb.email || null,
+      phone: fb.phoneNumber || null,
+    };
+  },
+});
 app.use(
   '/uploads',
   express.static(uploadsDir, {
@@ -1832,6 +1858,16 @@ app.post('/api/auth/account/change-password', async (req: Request, res: Response
     res.status(400).json({error: 'New password must be between 6 and 128 characters.'});
     return;
   }
+  const secProfile = securityCenter.getOrCreateSecProfile(fb.uid, fb.email, fb.phoneNumber);
+  if (secProfile.force_strong_password) {
+    const strength = evaluatePasswordStrength(newPassword);
+    if (!strength.isStrong) {
+      res.status(400).json({
+        error: `Force Strong Password is active. Missing: ${strength.missing.join(', ')}.`,
+      });
+      return;
+    }
+  }
   if (currentPassword === newPassword) {
     res.status(400).json({error: 'New password must be different from your current password.'});
     return;
@@ -1867,6 +1903,20 @@ app.post('/api/auth/account/change-password', async (req: Request, res: Response
     fb.uid,
     user.id,
   );
+  const nowIso = new Date().toISOString();
+  db.prepare('UPDATE sec_profiles SET password_changed_at = ?, updated_at = ? WHERE user_uid = ?').run(
+    nowIso,
+    nowIso,
+    fb.uid,
+  );
+  securityCenter.addHistoryLog({
+    userUid: fb.uid,
+    eventType: 'password_changed',
+    category: 'password',
+    severity: 'safe',
+    title: 'Account password changed',
+    details: 'Your password was updated and verified.',
+  });
   try {
     logSecurityEmail(
       user.id,
@@ -1920,6 +1970,15 @@ app.post('/api/auth/account/delete', async (req: Request, res: Response) => {
       db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
       db.prepare('DELETE FROM users WHERE id = ?').run(id);
     }
+    db.prepare('DELETE FROM sec_recovery_codes WHERE user_uid = ?').run(fb.uid);
+    db.prepare('DELETE FROM sec_sessions WHERE user_uid = ?').run(fb.uid);
+    db.prepare('DELETE FROM sec_trusted_devices WHERE user_uid = ?').run(fb.uid);
+    db.prepare('DELETE FROM sec_trusted_locations WHERE user_uid = ?').run(fb.uid);
+    db.prepare('DELETE FROM sec_biometrics WHERE user_uid = ?').run(fb.uid);
+    db.prepare('DELETE FROM sec_alerts WHERE user_uid = ?').run(fb.uid);
+    db.prepare('DELETE FROM sec_history_logs WHERE user_uid = ?').run(fb.uid);
+    db.prepare('DELETE FROM sec_2fa_challenges WHERE user_uid = ?').run(fb.uid);
+    db.prepare('DELETE FROM sec_profiles WHERE user_uid = ?').run(fb.uid);
     if (realEmail) {
       db.prepare('DELETE FROM otp_challenges WHERE lower(destination) = ?').run(realEmail);
     }
@@ -1929,11 +1988,19 @@ app.post('/api/auth/account/delete', async (req: Request, res: Response) => {
   });
 
   deleteTx(Array.from(matchedUsers));
+  verificationSystem.deleteUserVerificationData(fb.uid);
   res.json({ok: true, deleted: matchedUsers.size});
 });
 
 app.post('/api/auth/otp/password-login', (req: Request, res: Response) => {
-  const {identifier, password} = req.body as {identifier?: string; password?: string};
+  const {identifier, password, timezone, locationLabel, deviceModel, deviceKey} = req.body as {
+    identifier?: string;
+    password?: string;
+    timezone?: string;
+    locationLabel?: string;
+    deviceModel?: string;
+    deviceKey?: string;
+  };
   const trimmedId = (identifier || '').trim();
   if (!trimmedId || !password) {
     res.status(400).json({error: 'Enter your Gmail/phone number and password.'});
@@ -1958,7 +2025,28 @@ app.post('/api/auth/otp/password-login', (req: Request, res: Response) => {
     return;
   }
 
+  // Bank-level Security Center: check 3-wrong-password account lock
+  const preCheck = securityCenter.checkPrePasswordLogin(user.firebase_uid || null, req);
+  if (preCheck.blocked) {
+    res.status(preCheck.status).json({
+      code: preCheck.code,
+      retryAfterSeconds: preCheck.retryAfterSeconds,
+      error: preCheck.error,
+    });
+    return;
+  }
+
   if (!verifyPassword(password, user.password_hash)) {
+    const secFail = securityCenter.recordFailedPasswordLogin(user.firebase_uid || null, req);
+    if (secFail.locked) {
+      res.status(423).json({
+        code: 'ACCOUNT_LOCKED',
+        retryAfterSeconds: secFail.retryAfterSeconds,
+        alertEmail: secFail.alertEmail,
+        error: secFail.error,
+      });
+      return;
+    }
     const fail = recordOtpFailure(lockKey);
     if (fail.locked) {
       res.status(429).json({
@@ -1968,8 +2056,9 @@ app.post('/api/auth/otp/password-login', (req: Request, res: Response) => {
       });
       return;
     }
+    const left = Math.min(fail.remainingAttempts, secFail.remainingAttempts);
     res.status(401).json({
-      error: `Invalid email/phone or password. (${fail.remainingAttempts} ${fail.remainingAttempts === 1 ? 'try' : 'tries'} left)`,
+      error: `Invalid email/phone or password. (${left} ${left === 1 ? 'try' : 'tries'} left before account lock)`,
     });
     return;
   }
@@ -1981,9 +2070,48 @@ app.post('/api/auth/otp/password-login', (req: Request, res: Response) => {
     return;
   }
 
+  // Bank-level Security Center: Unknown Location Auto-Block & Two-Factor Authentication Challenge
+  const postCheck = securityCenter.evaluatePostPasswordLogin({
+    userUid: user.firebase_uid || null,
+    sqlUserId: user.id,
+    email: user.email,
+    phone: user.phone,
+    firebaseEmail,
+    firebaseSecret: user.firebase_bridge_secret,
+    req,
+    clientHints: {timezone, locationLabel, deviceModel, deviceKey},
+  });
+
+  if (postCheck.action === 'block') {
+    res.status(postCheck.status).json({
+      code: postCheck.code,
+      alertEmail: postCheck.alertEmail,
+      error: postCheck.error,
+    });
+    return;
+  }
+
+  if (postCheck.action === 'require_2fa') {
+    res.json({
+      legacyFallback: false,
+      requires2fa: true,
+      challengeId: postCheck.challengeId,
+      methods: postCheck.methods,
+      primaryMethod: postCheck.primaryMethod,
+      maskedEmail: postCheck.maskedEmail,
+      emailDestination: postCheck.emailDestination,
+      maskedPhone: postCheck.maskedPhone,
+      initialOtpCode: postCheck.initialOtpCode,
+      smsDemoHint: postCheck.smsDemoHint,
+      hasRecoveryCodes: postCheck.hasRecoveryCodes,
+    });
+    return;
+  }
+
   const sessionToken = createSession(user.id, req);
   res.json({
     legacyFallback: false,
+    requires2fa: false,
     firebaseEmail,
     firebaseSecret: user.firebase_bridge_secret,
     channel: user.email ? 'email' : 'phone',

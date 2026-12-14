@@ -1,5 +1,5 @@
 import {useEffect, useMemo, useRef, useState} from 'react';
-import type {ChangeEvent, FormEvent} from 'react';
+import type {ChangeEvent, FormEvent, MouseEvent} from 'react';
 import {
   AlertCircle,
   Briefcase,
@@ -18,6 +18,7 @@ import {
   Pencil,
   Phone,
   Plus,
+  ShieldCheck,
   ShieldOff,
   Upload,
   UserCheck,
@@ -38,12 +39,17 @@ import {
   toggleFollowPermanent,
   toggleReactionPermanent,
 } from '../lib/firestoreStore';
+import {
+  fetchProfileLockStateApi,
+  reportProfileScreenshotAttemptApi,
+} from '../lib/securityCenterApi';
 import type {
   CallType,
   CommentItem,
   NetworkData,
   PostItem,
   PostPrivacyLevel,
+  ProfileLockState,
   ReactionType,
   SocialPageDoc,
   UserProfile,
@@ -52,6 +58,7 @@ import {Avatar, CoverImage} from './MediaImage';
 import {PostCard} from './PostCard';
 import {PostComposer} from './PostComposer';
 import {ProfileActionSheet} from './ProfileActionSheet';
+import {useVerifiedUsers, VerifiedBadge} from './VerifiedBadge';
 
 interface ProfileViewProps {
   profileId: number;
@@ -137,8 +144,15 @@ export function ProfileView({
   const [profileTab, setProfileTab] = useState<'posts' | 'pages'>('posts');
   const [actionSheetOpen, setActionSheetOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [profileLock, setProfileLock] = useState<ProfileLockState>({
+    blockProfileScreenshot: false,
+    blockPhotoDownload: false,
+  });
+  const [screenshotShieldActive, setScreenshotShieldActive] = useState(false);
   const toastTimerRef = useRef<number | null>(null);
+  const screenshotShieldTimerRef = useRef<number | null>(null);
   const isOwnProfile = profileId === currentUser.id;
+  const {getBadge} = useVerifiedUsers();
 
   function showToast(msg: string) {
     setToastMessage(msg);
@@ -151,6 +165,7 @@ export function ProfileView({
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (screenshotShieldTimerRef.current) window.clearTimeout(screenshotShieldTimerRef.current);
     };
   }, []);
 
@@ -436,6 +451,66 @@ export function ProfileView({
     }
   }
 
+  const profileUidForLock = profile?.uid || '';
+
+  useEffect(() => {
+    let active = true;
+    if (!profileUidForLock) {
+      setProfileLock({blockProfileScreenshot: false, blockPhotoDownload: false});
+      return;
+    }
+    fetchProfileLockStateApi(profileUidForLock)
+      .then((state) => {
+        if (active) setProfileLock(state);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [profileUidForLock]);
+
+  useEffect(() => {
+    if (!profileLock.blockProfileScreenshot || !profileUidForLock) return;
+
+    const triggerShield = (source: string) => {
+      setScreenshotShieldActive(true);
+      if (screenshotShieldTimerRef.current) {
+        window.clearTimeout(screenshotShieldTimerRef.current);
+      }
+      screenshotShieldTimerRef.current = window.setTimeout(() => {
+        setScreenshotShieldActive(false);
+      }, 4500);
+      if (!isOwnProfile) {
+        void reportProfileScreenshotAttemptApi(profileUidForLock, source);
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      const isPrintScreen = e.key === 'PrintScreen';
+      const isSnip =
+        (e.ctrlKey || e.metaKey) &&
+        e.shiftKey &&
+        (key === 's' || key === '3' || key === '4' || key === '5');
+      const isPrint = (e.ctrlKey || e.metaKey) && key === 'p';
+      if (isPrintScreen || isSnip || isPrint) {
+        e.preventDefault();
+        triggerShield(
+          isPrintScreen
+            ? 'PrintScreen'
+            : isPrint
+              ? 'Print Shortcut'
+              : 'Screen Capture Shortcut',
+        );
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [profileLock.blockProfileScreenshot, profileUidForLock, isOwnProfile]);
+
   if (!profile) {
     return (
       <div className="bg-white dark:bg-[#1C1E21] border border-[#E4E6EB] dark:border-[#2E3035] rounded-2xl p-8 text-center">
@@ -515,8 +590,46 @@ export function ProfileView({
     !profile.call_privacy ||
     (profile.call_privacy === 'friends' && isFriend);
 
+  const photoDownloadBlocked = profileLock.blockPhotoDownload && !isOwnProfile;
+
+  function handleProtectedPhotoContextMenu(e: MouseEvent) {
+    if (!photoDownloadBlocked) return;
+    e.preventDefault();
+    showToast('Profile photo download is blocked by Privacy Lock.');
+  }
+
   return (
-    <div className="space-y-5">
+    <div
+      className={`space-y-5 relative ${
+        profileLock.blockProfileScreenshot ? 'print:hidden select-none' : ''
+      }`}
+    >
+      {/* Active Screenshot Protection Shield Overlay */}
+      {screenshotShieldActive && (
+        <div
+          role="alert"
+          className="fixed inset-0 z-[90] bg-[#0B1220]/95 backdrop-blur-xl flex items-center justify-center p-6"
+        >
+          <div className="max-w-sm w-full bg-[#16191F] border border-[#7F1D1D] rounded-2xl p-6 text-center space-y-3 shadow-2xl">
+            <span className="w-14 h-14 mx-auto rounded-2xl bg-[#3B181A] text-[#F87171] flex items-center justify-center">
+              <ShieldOff className="w-7 h-7" />
+            </span>
+            <h2 className="text-lg font-display font-bold text-white">
+              Screenshot Blocked
+            </h2>
+            <p className="text-xs text-[#CBD5E1] leading-relaxed">
+              This profile is protected by Privacy Lock. Screen capture and printing are blocked, and this attempt has been logged.
+            </p>
+            <button
+              type="button"
+              onClick={() => setScreenshotShieldActive(false)}
+              className="px-4 h-9 rounded-xl bg-[#252A34] hover:bg-[#334155] text-white text-xs font-semibold cursor-pointer"
+            >
+              Return to Profile
+            </button>
+          </div>
+        </div>
+      )}
       {/* Persistent Save Confirmation Banner */}
       {saveConfirmation && (
         <div
@@ -567,16 +680,42 @@ export function ProfileView({
       {/* Profile Header Card */}
       <section className="bg-white dark:bg-[#16191F] border border-[#E5E8EE] dark:border-[#252A34] rounded-2xl overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
         {/* Cover Banner */}
-        <div className="relative h-48 sm:h-64 bg-[#1E293B] overflow-hidden">
+        <div
+          onContextMenu={handleProtectedPhotoContextMenu}
+          onDragStart={(e) => photoDownloadBlocked && e.preventDefault()}
+          className={`relative h-48 sm:h-64 bg-[#1E293B] overflow-hidden ${
+            photoDownloadBlocked ? 'select-none' : ''
+          }`}
+        >
           <CoverImage src={displayedCover} alt={`${profile.name}'s cover photo`} />
+          {photoDownloadBlocked && (
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 z-10 bg-transparent"
+              onContextMenu={handleProtectedPhotoContextMenu}
+            />
+          )}
           <div className="absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-black/55 to-transparent pointer-events-none" />
+
+          {(profileLock.blockPhotoDownload || profileLock.blockProfileScreenshot) && (
+            <div className="absolute top-3 left-3 z-20 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#052E16]/85 border border-[#16A34A]/50 text-[#86EFAC] text-[11px] font-semibold backdrop-blur-xs">
+              <ShieldCheck className="w-3.5 h-3.5 text-[#4ADE80]" />
+              <span>
+                {profileLock.blockProfileScreenshot && profileLock.blockPhotoDownload
+                  ? 'Privacy Lock: Screenshot & Photo Guard'
+                  : profileLock.blockProfileScreenshot
+                    ? 'Screenshot Guard Active'
+                    : 'Photo Download Guard Active'}
+              </span>
+            </div>
+          )}
 
           {isOwnProfile && (
             <button
               type="button"
               onClick={() => (isEditing ? coverFileRef.current?.click() : openEditor())}
               disabled={uploadingCover}
-              className="absolute bottom-3.5 right-3.5 inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-black/70 hover:bg-black/85 text-white text-xs sm:text-sm font-medium backdrop-blur-xs transition-colors cursor-pointer"
+              className="absolute bottom-3.5 right-3.5 z-20 inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-black/70 hover:bg-black/85 text-white text-xs sm:text-sm font-medium backdrop-blur-xs transition-colors cursor-pointer"
             >
               {uploadingCover ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -592,17 +731,36 @@ export function ProfileView({
         <div className="px-5 sm:px-7 pb-6">
           <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 -mt-12 sm:-mt-14 relative z-10">
             <div className="flex flex-col sm:flex-row sm:items-end gap-4">
-              <div className="relative inline-block w-fit">
-                <div className="rounded-full p-1 bg-white dark:bg-[#1C1E21]">
+              <div
+                onContextMenu={handleProtectedPhotoContextMenu}
+                onDragStart={(e) => photoDownloadBlocked && e.preventDefault()}
+                className={`relative inline-block w-fit ${photoDownloadBlocked ? 'select-none' : ''}`}
+              >
+                <div className="rounded-full p-1 bg-white dark:bg-[#1C1E21] relative">
                   <Avatar src={displayedAvatar} name={profile.name} size="xl" />
+                  {photoDownloadBlocked && (
+                    <div
+                      aria-hidden="true"
+                      onContextMenu={handleProtectedPhotoContextMenu}
+                      className="absolute inset-0 rounded-full bg-transparent z-10"
+                    />
+                  )}
                 </div>
+                {profileLock.blockPhotoDownload && !isOwnProfile && (
+                  <span
+                    title="Profile Picture Guard: downloading is disabled"
+                    className="absolute bottom-1.5 right-1.5 z-20 w-8 h-8 rounded-full bg-[#16A34A] text-white flex items-center justify-center shadow-sm ring-2 ring-white dark:ring-[#1C1E21]"
+                  >
+                    <ShieldCheck className="w-4 h-4" />
+                  </span>
+                )}
                 {isOwnProfile && (
                   <button
                     type="button"
                     onClick={() => (isEditing ? avatarFileRef.current?.click() : openEditor())}
                     disabled={uploadingAvatar}
                     aria-label="Update profile avatar photo"
-                    className="absolute bottom-1.5 right-1.5 w-9 h-9 rounded-full bg-[#1877F2] hover:bg-[#166FE5] text-white flex items-center justify-center shadow-sm ring-2 ring-white dark:ring-[#1C1E21] cursor-pointer"
+                    className="absolute bottom-1.5 right-1.5 z-20 w-9 h-9 rounded-full bg-[#1877F2] hover:bg-[#166FE5] text-white flex items-center justify-center shadow-sm ring-2 ring-white dark:ring-[#1C1E21] cursor-pointer"
                   >
                     {uploadingAvatar ? (
                       <Loader2 className="w-4 h-4 animate-spin" />
@@ -614,14 +772,40 @@ export function ProfileView({
               </div>
 
               <div className="pb-1">
-                <h1 className="text-2xl sm:text-3xl font-display font-bold text-[#111827] dark:text-white leading-tight">
-                  {profile.name}
-                </h1>
-                {profile.username && (
-                  <p className="text-sm font-medium text-[#64748B] dark:text-[#94A3B8]">
-                    @{profile.username}
-                  </p>
-                )}
+                {(() => {
+                  const verifiedBadge = getBadge(profile.uid, profile.id);
+                  return (
+                    <>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h1 className="text-2xl sm:text-3xl font-display font-bold text-[#111827] dark:text-white leading-tight">
+                          {profile.name}
+                        </h1>
+                        {verifiedBadge && (
+                          <VerifiedBadge
+                            size="lg"
+                            title={`Verified Account · ${verifiedBadge.category}`}
+                          />
+                        )}
+                      </div>
+                      {verifiedBadge && (
+                        <p className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-[#1877F2] dark:text-[#60A5FA] mt-0.5">
+                          <VerifiedBadge size="xs" />
+                          <span>Verified Account</span>
+                          {verifiedBadge.category && (
+                            <span className="text-[#64748B] dark:text-[#94A3B8] font-medium">
+                              · {verifiedBadge.category}
+                            </span>
+                          )}
+                        </p>
+                      )}
+                      {profile.username && (
+                        <p className="text-sm font-medium text-[#64748B] dark:text-[#94A3B8]">
+                          @{profile.username}
+                        </p>
+                      )}
+                    </>
+                  );
+                })()}
                 <div className="flex items-center gap-2 text-sm text-[#65676B] dark:text-[#9CA3AF] mt-1 tabular-nums flex-wrap">
                   <span>
                     <strong className="text-[#111827] dark:text-[#F3F4F6] font-semibold">

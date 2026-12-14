@@ -46,6 +46,7 @@ import {
   ReactionSummaryBar,
   ReactionViewerModal,
 } from './ReactionPicker';
+import {useVerifiedUsers, VerifiedBadge} from './VerifiedBadge';
 
 interface PostCardProps {
   post: PostItem;
@@ -90,6 +91,7 @@ export function PostCard({
   onCommentDeleted,
   onDeletePost,
 }: PostCardProps) {
+  const {isVerified} = useVerifiedUsers();
   const [showComments, setShowComments] = useState(post.comments.length > 0 && post.comments.length <= 3);
   const [commentText, setCommentText] = useState('');
   const [submittingComment, setSubmittingComment] = useState(false);
@@ -453,6 +455,9 @@ export function PostCard({
                 >
                   {displayName}
                 </button>
+                {!isPagePost && isVerified(post.author_uid, post.user_id) && (
+                  <VerifiedBadge size="sm" />
+                )}
                 {isPagePost && (
                   <span className="text-[11px] font-semibold text-[#1877F2] dark:text-[#60A5FA]">
                     · Page
@@ -629,9 +634,12 @@ export function PostCard({
                             <button
                               type="button"
                               onClick={() => onOpenProfile(comment.user_id)}
-                              className="text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] hover:underline block text-left cursor-pointer"
+                              className="inline-flex items-center gap-1 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] hover:underline text-left cursor-pointer"
                             >
-                              {comment.author_name}
+                              <span>{comment.author_name}</span>
+                              {isVerified(comment.author_uid, comment.user_id) && (
+                                <VerifiedBadge size="xs" />
+                              )}
                             </button>
                             <p className="text-sm text-[#1E293B] dark:text-[#E2E8F0] mt-0.5 break-words whitespace-pre-wrap">
                               {comment.content}
@@ -718,9 +726,12 @@ export function PostCard({
                                     <button
                                       type="button"
                                       onClick={() => onOpenProfile(reply.user_id)}
-                                      className="text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] hover:underline block text-left cursor-pointer"
+                                      className="inline-flex items-center gap-1 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] hover:underline text-left cursor-pointer"
                                     >
-                                      {reply.author_name}
+                                      <span>{reply.author_name}</span>
+                                      {isVerified(reply.author_uid, reply.user_id) && (
+                                        <VerifiedBadge size="xs" />
+                                      )}
                                     </button>
                                     <p className="text-[13px] text-[#1E293B] dark:text-[#E2E8F0] mt-0.5 break-words whitespace-pre-wrap">
                                       {reply.reply_to_name && (

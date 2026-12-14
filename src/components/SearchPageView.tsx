@@ -24,6 +24,7 @@ import {
 import {togglePageFollowPermanent} from '../lib/pageService';
 import type {NetworkData, SocialPageDoc, UserProfile} from '../types';
 import {Avatar} from './MediaImage';
+import {useVerifiedUsers, VerifiedBadge} from './VerifiedBadge';
 
 interface SearchPageViewProps {
   currentUser: UserProfile;
@@ -50,6 +51,7 @@ export function SearchPageView({
   onOpenChat,
   onOpenPage,
 }: SearchPageViewProps) {
+  const {isVerified} = useVerifiedUsers();
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<SearchFilter>('all');
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -282,9 +284,10 @@ export function SearchPageView({
                         <button
                           type="button"
                           onClick={() => onOpenProfile(person.id)}
-                          className="font-display font-semibold text-sm sm:text-base text-[#0F172A] dark:text-white hover:underline truncate block text-left cursor-pointer"
+                          className="inline-flex items-center gap-1.5 max-w-full font-display font-semibold text-sm sm:text-base text-[#0F172A] dark:text-white hover:underline text-left cursor-pointer"
                         >
-                          {person.name}
+                          <span className="truncate">{person.name}</span>
+                          {isVerified(person.uid, person.id) && <VerifiedBadge size="sm" />}
                         </button>
                         <p className="text-xs text-[#64748B] dark:text-[#94A3B8] truncate">
                           {person.work || person.location || person.bio || 'Verve member'}

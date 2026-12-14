@@ -269,10 +269,28 @@ export async function syncFirebaseAccountApi(firebaseIdToken: string, name?: str
 export async function passwordLoginOtpApi(params: {
   identifier: string;
   password: string;
+  timezone?: string;
+  locationLabel?: string;
+  deviceModel?: string;
+  deviceKey?: string;
 }): Promise<
   | {legacyFallback: true}
   | {
       legacyFallback: false;
+      requires2fa: true;
+      challengeId: string;
+      methods: Array<'authenticator' | 'sms' | 'email'>;
+      primaryMethod: 'authenticator' | 'sms' | 'email';
+      maskedEmail: string;
+      emailDestination: string;
+      maskedPhone: string;
+      initialOtpCode: string | null;
+      smsDemoHint: string | null;
+      hasRecoveryCodes: boolean;
+    }
+  | {
+      legacyFallback: false;
+      requires2fa?: false;
       firebaseEmail: string;
       firebaseSecret: string;
       channel: 'email' | 'phone';

@@ -3,6 +3,7 @@ import type {FormEvent, MouseEvent} from 'react';
 import {
   AlertCircle,
   ArrowUpDown,
+  BadgeCheck,
   BarChart3,
   Bookmark,
   CalendarDays,
@@ -54,10 +55,12 @@ import {ensureAndLoadUserProfile} from '../lib/firestoreStore';
 import type {AppView, SettingsSection, UserProfile} from '../types';
 import {ContactFormCard} from './ContactFormCard';
 import {Avatar} from './MediaImage';
+import {useVerifiedUsers, VerifiedBadge} from './VerifiedBadge';
 
 interface MenuViewProps {
   currentUser: UserProfile;
   theme: 'light' | 'dark';
+  securityScore?: number | null;
   onToggleTheme: () => void;
   onNavigate: (view: AppView, profileId?: number) => void;
   onSwitchedAccount: (user: UserProfile, token: string) => void;
@@ -76,6 +79,22 @@ interface ShortcutItem {
 }
 
 const SHORTCUTS: ShortcutItem[] = [
+  {
+    id: 'verification',
+    label: 'Blue Verification',
+    view: 'verification',
+    iconBg: 'bg-[#EFF6FF] dark:bg-[#1E3A8A]/45',
+    iconColor: 'text-[#1877F2] dark:text-[#60A5FA]',
+    icon: BadgeCheck,
+  },
+  {
+    id: 'security-center',
+    label: 'Security Center',
+    view: 'security-center',
+    iconBg: 'bg-[#ECFDF5] dark:bg-[#064E3B]/45',
+    iconColor: 'text-[#16A34A] dark:text-[#4ADE80]',
+    icon: ShieldCheck,
+  },
   {
     id: 'dashboard',
     label: 'Professional dashboard',
@@ -192,6 +211,7 @@ function isSameAccount(acc: VaultAccountRecord, user: UserProfile): boolean {
 export function MenuView({
   currentUser,
   theme,
+  securityScore,
   onToggleTheme,
   onNavigate,
   onSwitchedAccount,
@@ -199,6 +219,7 @@ export function MenuView({
   onLogout,
   onOpenSettingsSection,
 }: MenuViewProps) {
+  const {isVerified} = useVerifiedUsers();
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [sortAlpha, setSortAlpha] = useState(false);
@@ -416,8 +437,9 @@ export function MenuView({
           >
             <Avatar src={currentUser.avatar_url} name={currentUser.name} size="md" />
             <div className="min-w-0">
-              <p className="font-display font-semibold text-base text-[#0F172A] dark:text-white truncate">
-                {currentUser.name}
+              <p className="inline-flex items-center gap-1.5 max-w-full font-display font-semibold text-base text-[#0F172A] dark:text-white">
+                <span className="truncate">{currentUser.name}</span>
+                {isVerified(currentUser.uid, currentUser.id) && <VerifiedBadge size="sm" />}
               </p>
               <p className="text-xs text-[#64748B] dark:text-[#94A3B8]">View your profile</p>
             </div>
@@ -528,8 +550,9 @@ export function MenuView({
               <div className="flex items-center gap-3 min-w-0">
                 <Avatar src={currentUser.avatar_url} name={currentUser.name} size="sm" />
                 <div className="min-w-0">
-                  <p className="text-sm font-semibold text-[#0F172A] dark:text-white truncate">
-                    {currentUser.name}
+                  <p className="inline-flex items-center gap-1 max-w-full text-sm font-semibold text-[#0F172A] dark:text-white">
+                    <span className="truncate">{currentUser.name}</span>
+                    {isVerified(currentUser.uid, currentUser.id) && <VerifiedBadge size="xs" />}
                   </p>
                   <p className="text-xs text-[#64748B] dark:text-[#94A3B8] truncate">
                     {currentUser.email || currentUser.phone || 'Active now'}
@@ -850,6 +873,56 @@ export function MenuView({
 
         {settingsOpen && (
           <div className="space-y-2">
+            <button
+              type="button"
+              onClick={() => onNavigate('verification')}
+              className="w-full bg-[#EFF6FF] dark:bg-[#172554]/45 border border-[#BFDBFE] dark:border-[#1E40AF] hover:border-[#1877F2] rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 text-left transition-all cursor-pointer"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <span className="w-9 h-9 rounded-xl bg-white dark:bg-[#1E3A8A]/60 flex items-center justify-center shrink-0">
+                  <VerifiedBadge size="md" />
+                </span>
+                <div className="min-w-0">
+                  <p className="font-display font-bold text-sm text-[#1E3A8A] dark:text-[#DBEAFE]">
+                    Blue Verification Center
+                  </p>
+                  <p className="text-xs text-[#1D4ED8] dark:text-[#93C5FD] truncate">
+                    Request Blue Verified Badge, upload NID &amp; Live Selfie, or open Admin Panel
+                  </p>
+                </div>
+              </div>
+              {isVerified(currentUser.uid, currentUser.id) && (
+                <span className="text-xs font-bold text-[#1877F2] dark:text-[#60A5FA] shrink-0">
+                  Verified
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onNavigate('security-center')}
+              className="w-full bg-[#ECFDF5] dark:bg-[#052E16]/45 border border-[#A7F3D0] dark:border-[#166534] hover:border-[#16A34A] rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 text-left transition-all cursor-pointer"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <span className="w-9 h-9 rounded-xl bg-[#16A34A] text-white flex items-center justify-center shrink-0">
+                  <ShieldCheck className="w-5 h-5" />
+                </span>
+                <div className="min-w-0">
+                  <p className="font-display font-bold text-sm text-[#065F46] dark:text-[#DCFCE7]">
+                    Bank-Level Security Center
+                  </p>
+                  <p className="text-xs text-[#047857] dark:text-[#86EFAC] truncate">
+                    Security Score, 2FA, Recovery Codes, App Lock, Sessions &amp; Privacy Guard
+                  </p>
+                </div>
+              </div>
+              {typeof securityScore === 'number' && (
+                <span className="text-xs font-bold tabular-nums text-[#065F46] dark:text-[#4ADE80] shrink-0">
+                  {securityScore}% Safe
+                </span>
+              )}
+            </button>
+
             <button
               type="button"
               onClick={() => onOpenSettingsSection('account')}

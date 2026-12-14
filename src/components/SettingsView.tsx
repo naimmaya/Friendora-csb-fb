@@ -61,12 +61,14 @@ import {
   unblockUserPermanent,
 } from '../lib/firestoreStore';
 import {getAppStrings} from '../lib/i18n';
+import {verifyMyselfAsOwnerApi} from '../lib/verificationApi';
 import type {
   AppLanguage,
   BlockedUserItem,
   ContactPrivacyLevel,
   FirestoreUserSettings,
   LoginActivityItem,
+  MyVerificationStatus,
   PostPrivacyLevel,
   ProfilePrivacyLevel,
   SettingsSection,
@@ -75,6 +77,7 @@ import type {
   UserProfile,
 } from '../types';
 import {Avatar} from './MediaImage';
+import {useVerifiedUsers, VerifiedBadge} from './VerifiedBadge';
 
 type ActiveCategory = 'account' | 'security' | 'privacy' | 'notifications' | 'appearance' | 'support';
 
@@ -90,6 +93,11 @@ interface SettingsViewProps {
   onUserUpdated: (user: UserProfile) => void;
   onBackToMenu: () => void;
   onOpenProfile: () => void;
+  onOpenSecurityCenter?: () => void;
+  securityScore?: number | null;
+  verificationStatus?: MyVerificationStatus | null;
+  onOpenVerification?: (tab?: 'request' | 'admin') => void;
+  onVerificationUpdated?: () => Promise<void> | void;
   onLogout: () => void;
   onAccountDeleted: () => void;
 }
@@ -198,9 +206,16 @@ export function SettingsView({
   onUserUpdated,
   onBackToMenu,
   onOpenProfile,
+  onOpenSecurityCenter,
+  securityScore,
+  verificationStatus,
+  onOpenVerification,
+  onVerificationUpdated,
   onLogout,
   onAccountDeleted,
 }: SettingsViewProps) {
+  const {isVerified, getBadge, refreshBadges} = useVerifiedUsers();
+  const [verifyingOwnId, setVerifyingOwnId] = useState(false);
   const t = useMemo(() => getAppStrings(language), [language]);
   const [activeCategory, setActiveCategory] = useState<ActiveCategory>(() =>
     mapInitialCategory(initialSection),
@@ -655,6 +670,13 @@ export function SettingsView({
   const searchIndex = useMemo<SearchableSettingEntry[]>(
     () => [
       {
+        id: 'blue-verification',
+        category: 'account',
+        title: 'Blue Verification & Verify My ID',
+        subtitle: 'Facebook-style blue tick, Request Verification, or verify directly as Owner/Admin',
+        keywords: 'verify verification blue tick badge nid passport selfie owner admin verified account',
+      },
+      {
         id: 'edit-profile',
         category: 'account',
         title: t.settings.account.editProfileTitle,
@@ -983,6 +1005,112 @@ export function SettingsView({
           {/* ============================================================== */}
           {activeCategory === 'account' && (
             <div className="space-y-4">
+              {/* Facebook-Style Blue Verification & Owner "Verify My ID" Card */}
+              {(() => {
+                const ownVerified =
+                  Boolean(verificationStatus?.isVerified) ||
+                  isVerified(currentUser.uid, currentUser.id);
+                const ownBadge =
+                  verificationStatus?.badge || getBadge(currentUser.uid, currentUser.id);
+                const canOwnerDirectVerify = Boolean(
+                  !ownVerified &&
+                    (verificationStatus?.isAdmin || verificationStatus?.canClaimOwner),
+                );
+
+                return (
+                  <section className="bg-white dark:bg-[#16191F] border border-[#BFDBFE] dark:border-[#1E3A8A] rounded-2xl p-5 sm:p-6 space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div className="flex items-start gap-3.5 min-w-0">
+                        <span className="w-11 h-11 rounded-xl bg-[#EFF6FF] dark:bg-[#1E3A8A]/45 flex items-center justify-center shrink-0">
+                          <VerifiedBadge size="lg" />
+                        </span>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <h2 className="text-base sm:text-lg font-display font-bold text-[#0F172A] dark:text-white">
+                              {ownVerified ? 'Verified Account' : 'Blue Verification'}
+                            </h2>
+                            {ownVerified && <VerifiedBadge size="sm" />}
+                          </div>
+                          <p className="text-xs sm:text-sm text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                            {ownVerified
+                              ? `Your Facebook-style blue verified badge is active everywhere (${ownBadge?.category || 'Public Figure'}).`
+                              : canOwnerDirectVerify
+                                ? 'Owner/Admin access detected. Verify your own ID directly with one click or review user verification requests.'
+                                : verificationStatus?.latestRequest?.status === 'pending'
+                                  ? 'Your verification request is currently under admin review.'
+                                  : 'Apply for an official Facebook-style blue verified badge with NID/Passport and Live Selfie.'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {canOwnerDirectVerify && (
+                          <button
+                            type="button"
+                            disabled={verifyingOwnId}
+                            onClick={async () => {
+                              setBanner(null);
+                              setVerifyingOwnId(true);
+                              try {
+                                await verifyMyselfAsOwnerApi({
+                                  fullName: currentUser.name,
+                                  category: 'Public Figure',
+                                  numericId: currentUser.id,
+                                });
+                                await refreshBadges();
+                                await onVerificationUpdated?.();
+                                setBanner({
+                                  type: 'success',
+                                  text: 'Your ID is now Blue Verified! Your blue tick is live across Profile, Posts, Comments, Search, and Chat.',
+                                });
+                              } catch (err) {
+                                setBanner({
+                                  type: 'error',
+                                  text:
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'Could not verify your ID right now.',
+                                });
+                              } finally {
+                                setVerifyingOwnId(false);
+                              }
+                            }}
+                            className="inline-flex items-center justify-center gap-2 px-4 h-10 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-xs sm:text-sm font-semibold whitespace-nowrap disabled:opacity-60 transition-colors cursor-pointer"
+                          >
+                            {verifyingOwnId ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <VerifiedBadge size="sm" />
+                            )}
+                            <span>{verifyingOwnId ? 'Verifying...' : 'Verify My ID'}</span>
+                          </button>
+                        )}
+
+                        {onOpenVerification && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenVerification('request')}
+                            className="inline-flex items-center justify-center gap-1.5 px-3.5 h-10 rounded-xl bg-[#F4F6F9] dark:bg-[#232732] hover:bg-[#E5E8EE] dark:hover:bg-[#2D3342] text-xs font-semibold text-[#0F172A] dark:text-white whitespace-nowrap transition-colors cursor-pointer"
+                          >
+                            <span>{ownVerified ? 'Verification Details' : 'Request Verification'}</span>
+                          </button>
+                        )}
+
+                        {onOpenVerification && verificationStatus?.isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenVerification('admin')}
+                            className="inline-flex items-center justify-center gap-1.5 px-3.5 h-10 rounded-xl bg-[#EFF6FF] dark:bg-[#1E3A8A]/45 border border-[#BFDBFE] dark:border-[#1E40AF] text-xs font-semibold text-[#1877F2] dark:text-[#60A5FA] hover:bg-[#DBEAFE] dark:hover:bg-[#1E3A8A]/70 whitespace-nowrap transition-colors cursor-pointer"
+                          >
+                            <span>Admin Panel</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </section>
+                );
+              })()}
+
               {/* Edit Profile Card */}
               <form
                 onSubmit={handleSaveEditProfile}
@@ -1273,6 +1401,39 @@ export function SettingsView({
           {/* ============================================================== */}
           {activeCategory === 'security' && (
             <div className="space-y-4">
+              {onOpenSecurityCenter && (
+                <div className="bg-[#ECFDF5] dark:bg-[#052E16]/45 border border-[#A7F3D0] dark:border-[#166534] rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="flex items-start gap-3">
+                    <span className="w-10 h-10 rounded-xl bg-[#16A34A] text-white flex items-center justify-center shrink-0">
+                      <Shield className="w-5 h-5" />
+                    </span>
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h2 className="text-base font-display font-bold text-[#065F46] dark:text-[#DCFCE7]">
+                          Bank-Level Security Center
+                        </h2>
+                        {typeof securityScore === 'number' && (
+                          <span className="text-xs font-bold tabular-nums text-[#047857] dark:text-[#4ADE80]">
+                            · {securityScore}% Safe
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-[#047857] dark:text-[#86EFAC] mt-0.5 leading-relaxed">
+                        Manage 2FA (Authenticator, SMS, Email), 10 Recovery Codes, Login Alerts, Biometric &amp; PIN App Lock, Trusted Devices, Privacy Lock, and full Security History.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onOpenSecurityCenter}
+                    className="inline-flex items-center justify-center gap-2 px-4 h-10 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <span>Open Security Center</span>
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
               {/* Change Password */}
               <form
                 onSubmit={handleChangePassword}
